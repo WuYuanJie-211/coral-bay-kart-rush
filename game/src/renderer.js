@@ -707,21 +707,68 @@ export function createGameRenderer(canvas) {
   }
 
   function drawOilSlickSprite(sx, sy, scale) {
-    const rx = Math.max(12, 1.55 * scale * 1.4);
-    const ry = rx * 0.34;
+    const rx = Math.max(11, 1.22 * scale * 1.28);
+    const ry = rx * 0.38;
+    const outline = Math.max(2.5, Math.min(4, rx * 0.085));
     ctx.save();
     ctx.translate(sx, sy);
+
+    // Subtle ground contact shadow
+    ctx.fillStyle = PALETTE.inkShadow;
+    ctx.beginPath();
+    ctx.ellipse(2, 3, rx * 1.04, ry * 1.05, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Organic wavy/lobular toy-plastic oil puddle silhouette
+    ctx.beginPath();
+    ctx.moveTo(-rx * 0.92, -ry * 0.12);
+    ctx.bezierCurveTo(-rx * 1.06, -ry * 0.78, -rx * 0.38, -ry * 1.12, rx * 0.08, -ry * 0.88);
+    ctx.bezierCurveTo(rx * 0.52, -ry * 1.15, rx * 1.08, -ry * 0.62, rx * 0.96, 0.04 * ry);
+    ctx.bezierCurveTo(rx * 1.04, ry * 0.78, rx * 0.44, ry * 1.12, -rx * 0.04, ry * 0.88);
+    ctx.bezierCurveTo(-rx * 0.54, ry * 1.14, -rx * 1.04, ry * 0.62, -rx * 0.92, -ry * 0.12);
+    ctx.closePath();
     ctx.fillStyle = '#6D28D9';
+    ctx.fill();
     ctx.strokeStyle = PALETTE.ink;
-    ctx.lineWidth = Math.max(2, Math.min(4, rx * 0.08));
-    ctx.beginPath();
-    ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.lineWidth = outline;
+    ctx.lineJoin = 'round';
     ctx.stroke();
-    ctx.fillStyle = '#C084FC';
+
+    // Inner bright violet oil sheen pool
+    ctx.fillStyle = '#8B5CF6';
     ctx.beginPath();
-    ctx.ellipse(-rx * 0.26, -ry * 0.15, rx * 0.34, ry * 0.28, -0.2, 0, Math.PI * 2);
+    ctx.ellipse(-rx * 0.08, -ry * 0.06, rx * 0.58, ry * 0.48, -0.1, 0, Math.PI * 2);
     ctx.fill();
+
+    // Crisp lavender-white glossy highlight arc
+    ctx.strokeStyle = '#F5F3FF';
+    ctx.lineWidth = Math.max(2, outline * 0.8);
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.arc(-rx * 0.14, ry * 0.06, rx * 0.44, Math.PI * 1.14, Math.PI * 1.62);
+    ctx.stroke();
+
+    // Small secondary specular dot
+    ctx.fillStyle = '#FFFFFF';
+    ctx.beginPath();
+    ctx.ellipse(rx * 0.36, -ry * 0.24, rx * 0.10, ry * 0.12, -0.25, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 3 tiny ink-outlined splash droplets scattered cleanly around puddle
+    const drops = [
+      { dx: -rx * 1.24, dy: -ry * 0.28, r: rx * 0.12 },
+      { dx: rx * 1.22, dy: ry * 0.36, r: rx * 0.095 },
+      { dx: rx * 0.62, dy: -ry * 1.22, r: rx * 0.085 },
+    ];
+    for (const d of drops) {
+      ctx.fillStyle = '#7C3AED';
+      ctx.strokeStyle = PALETTE.ink;
+      ctx.lineWidth = Math.max(2, outline * 0.72);
+      ctx.beginPath();
+      ctx.ellipse(d.dx, d.dy, d.r, d.r * 0.56, 0.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
     ctx.restore();
   }
 
@@ -878,7 +925,8 @@ export function createGameRenderer(canvas) {
       ctx.arc(ex, ey, pipeR * 0.52, 0, Math.PI * 2);
       ctx.fill();
 
-      // Blazing Nitro Exhaust Flames (#FFB020 -> #FF5A2A) when boosting!
+      // Blazing Nitro Exhaust Flames (#FFB020 -> #FF5A2A) when boosting,
+      // or cel-shaded white exhaust puffs on close racing karts for crisp motion!
       if (kart.boostTimer > 0) {
         const fl = kartH * (0.28 + Math.sin(elapsed * 52 + side) * 0.07);
         ctx.fillStyle = PALETTE.flameOuter;
@@ -895,6 +943,28 @@ export function createGameRenderer(canvas) {
         ctx.lineTo(ex + pipeR * 0.7, ey);
         ctx.closePath();
         ctx.fill();
+      } else if (kart.speedKmh >= 85 && kartW >= 105) {
+        const phase = (elapsed * 7 + kart.number * 0.7 + (side > 0 ? 0.5 : 0)) % 1;
+        const p1R = pipeR * (0.72 + phase * 0.26);
+        const p2R = pipeR * (0.50 + ((phase + 0.5) % 1) * 0.22);
+        const puffOutline = Math.max(1.8, outline * 0.45);
+        const puffs = [
+          { px: ex + side * pipeR * 0.45, py: ey + pipeR * (1.25 + phase * 0.6), r: p1R },
+          { px: ex + side * pipeR * 1.05, py: ey + pipeR * (2.15 + ((phase + 0.5) % 1) * 0.5), r: p2R },
+        ];
+        for (const pf of puffs) {
+          ctx.fillStyle = '#FFFFFF';
+          ctx.strokeStyle = PALETTE.ink;
+          ctx.lineWidth = puffOutline;
+          ctx.beginPath();
+          ctx.arc(pf.px, pf.py, pf.r, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = '#D6EEFF';
+          ctx.beginPath();
+          ctx.arc(pf.px + pf.r * 0.16, pf.py + pf.r * 0.2, pf.r * 0.48, 0, Math.PI * 2);
+          ctx.fill();
+        }
       }
     }
 
@@ -984,18 +1054,35 @@ export function createGameRenderer(canvas) {
       ctx.lineWidth = 4.5;
       drawLockCorners(ctx, half, arm);
 
-      // Crisp "LOCK" tag above reticle
-      drawRoundedRect(ctx, -40, -half - 34, 80, 28, 8);
+      // Crisp "LOCK" tag docked cleanly to the right of the reticle (zero overlap with FINISH gantry!)
+      const tagX = half + 12;
+      const tagY = -13;
+      const tagW = 74;
+      const tagH = 26;
+      ctx.strokeStyle = PALETTE.ink;
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.moveTo(half + 1, 0);
+      ctx.lineTo(tagX + 1, 0);
+      ctx.stroke();
+      ctx.strokeStyle = '#FF3355';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(half + 1, 0);
+      ctx.lineTo(tagX + 1, 0);
+      ctx.stroke();
+
+      drawRoundedRect(ctx, tagX, tagY, tagW, tagH, 8);
       ctx.fillStyle = '#FF3355';
       ctx.fill();
       ctx.strokeStyle = PALETTE.ink;
       ctx.lineWidth = 3;
       ctx.stroke();
       ctx.fillStyle = '#FFFFFF';
-      ctx.font = '900 18px "Segoe UI", sans-serif';
+      ctx.font = '900 17px "Segoe UI", sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText('LOCK', 0, -half - 20);
+      ctx.fillText('LOCK', tagX + tagW * 0.5, tagY + tagH * 0.5 + 0.5);
       ctx.restore();
     }
   }
@@ -1257,26 +1344,75 @@ export function createGameRenderer(canvas) {
     ctx.fillStyle = '#FF4D5A';
     ctx.fillRect(ox + s0.mapX * sc - 4, oy + s0.mapY * sc - 4, 8, 8);
 
-    // Rival dots then hero dot on top
-    for (const k of karts) {
-      if (k.isPlayer) continue;
+    // Project all 8 karts using real track position + lateral offset, then apply gentle
+    // display-only separation so every rival dot is distinctly visible (hero drawn last on top)
+    const minSep = 8.2;
+    const minXBound = x + 10;
+    const maxXBound = x + size - 10;
+    const minYBound = y + 10;
+    const maxYBound = y + size - 10;
+    const dotNodes = karts.map((k) => {
       const seg = sampleTrackAtS(track, k.s);
-      ctx.fillStyle = k.body;
+      const latPx = Math.max(-5.5, Math.min(5.5, k.x * 1.15));
+      const bx = ox + seg.mapX * sc + seg.nx * latPx;
+      const by = oy + seg.mapY * sc + seg.ny * latPx;
+      return { kart: k, bx, by, px: bx, py: by };
+    });
+
+    for (let iter = 0; iter < 5; iter++) {
+      for (let i = 0; i < dotNodes.length; i++) {
+        for (let j = i + 1; j < dotNodes.length; j++) {
+          const a = dotNodes[i];
+          const b = dotNodes[j];
+          let dx = b.px - a.px;
+          let dy = b.py - a.py;
+          let dist = Math.hypot(dx, dy);
+          if (dist < minSep) {
+            if (dist < 0.01) {
+              const ang = ((i * 1.7 + j * 2.3) % (Math.PI * 2));
+              dx = Math.cos(ang);
+              dy = Math.sin(ang);
+              dist = 1;
+            }
+            const push = (minSep - dist) * 0.52;
+            const ux = dx / dist;
+            const uy = dy / dist;
+            if (!a.kart.isPlayer) { a.px -= ux * push; a.py -= uy * push; }
+            if (!b.kart.isPlayer) { b.px += ux * push; b.py += uy * push; }
+          }
+        }
+      }
+      for (const n of dotNodes) {
+        const offX = Math.max(-9, Math.min(9, n.px - n.bx));
+        const offY = Math.max(-9, Math.min(9, n.py - n.by));
+        n.px = Math.max(minXBound, Math.min(maxXBound, n.bx + offX));
+        n.py = Math.max(minYBound, Math.min(maxYBound, n.by + offY));
+      }
+    }
+
+    // Draw all 7 rival dots cleanly with crisp #141B34 ink rings
+    for (const n of dotNodes) {
+      if (n.kart.isPlayer) continue;
+      ctx.fillStyle = n.kart.body;
       ctx.strokeStyle = PALETTE.ink;
-      ctx.lineWidth = 1.6;
+      ctx.lineWidth = 1.8;
       ctx.beginPath();
-      ctx.arc(ox + seg.mapX * sc, oy + seg.mapY * sc, 4.5, 0, Math.PI * 2);
+      ctx.arc(n.px, n.py, 4.6, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
     }
-    const hero = karts.find((k) => k.isPlayer);
-    if (hero) {
-      const seg = sampleTrackAtS(track, hero.s);
-      ctx.fillStyle = hero.body;
-      ctx.strokeStyle = '#FFFFFF';
-      ctx.lineWidth = 2.6;
+    // Draw larger white-ringed hero dot last on top
+    const heroNode = dotNodes.find((n) => n.kart.isPlayer);
+    if (heroNode) {
+      ctx.fillStyle = PALETTE.ink;
       ctx.beginPath();
-      ctx.arc(ox + seg.mapX * sc, oy + seg.mapY * sc, 6.8, 0, Math.PI * 2);
+      ctx.arc(heroNode.px, heroNode.py, 7.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = heroNode.kart.body;
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.arc(heroNode.px, heroNode.py, 5.8, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
     }
@@ -1619,17 +1755,21 @@ export function createGameRenderer(canvas) {
   }
 
   function drawSpeedLines(player, m, elapsed) {
-    if (player.boostTimer <= 0) return;
+    const isBoost = player.boostTimer > 0;
+    if (!isBoost && player.speedKmh < 115) return;
     const { W, H } = m;
     const cx = W * 0.5;
     const cy = H * 0.45;
     ctx.save();
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
-    ctx.lineWidth = 3.5;
+    ctx.strokeStyle = isBoost ? 'rgba(255, 255, 255, 0.56)' : 'rgba(255, 255, 255, 0.34)';
+    ctx.lineWidth = isBoost ? 3.5 : 2.5;
     ctx.lineCap = 'round';
-    for (let i = 0; i < 18; i++) {
-      const a = (i / 18) * Math.PI * 2 + Math.sin(elapsed * 8 + i) * 0.03;
-      const r0 = Math.min(W, H) * 0.44 + ((i * 23) % 38);
+    const rays = isBoost ? 18 : 14;
+    for (let i = 0; i < rays; i++) {
+      const a = (i / rays) * Math.PI * 2 + Math.sin(elapsed * 8 + i) * 0.03;
+      // Keep non-boost peripheral streaks near outer edges so center action stays crystal clear
+      const baseR = isBoost ? 0.44 : 0.52;
+      const r0 = Math.min(W, H) * baseR + ((i * 23) % 36);
       const r1 = Math.max(W, H) * 0.72;
       ctx.beginPath();
       ctx.moveTo(cx + Math.cos(a) * r0, cy + Math.sin(a) * r0);
