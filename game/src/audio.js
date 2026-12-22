@@ -1,4 +1,4 @@
-// Lightweight procedural Web Audio sound synthesizer for Solaris GP.
+// Procedural Web Audio sound synthesizer for Coral Bay Kart Rush.
 // Unlocked cleanly on first user gesture; silent and zero-cost in headless browsers.
 
 export function createSoundEngine() {
@@ -33,7 +33,7 @@ export function createSoundEngine() {
       engineGain = audio.createGain();
       const filter = audio.createBiquadFilter();
       engineOsc.type = 'sawtooth';
-      engineOsc.frequency.value = 68;
+      engineOsc.frequency.value = 70;
       filter.type = 'lowpass';
       filter.frequency.value = 340;
       engineGain.gain.value = 0.0001;
@@ -42,7 +42,6 @@ export function createSoundEngine() {
       engineGain.connect(audio.destination);
       engineOsc.start();
 
-      // Subtle filtered noise bed for drifting tires
       const noiseLen = audio.sampleRate;
       const noiseBuf = audio.createBuffer(1, noiseLen, audio.sampleRate);
       const data = noiseBuf.getChannelData(0);
@@ -91,10 +90,10 @@ export function createSoundEngine() {
       driftGain.gain.setTargetAtTime(0.0001, now, 0.06);
       return;
     }
-    const targetFreq = 64 + Math.max(0, speedRatio) * 115 + (isBoosting ? 42 : 0);
+    const targetFreq = 66 + Math.max(0, speedRatio) * 118 + (isBoosting ? 44 : 0);
     engineOsc.frequency.setTargetAtTime(targetFreq, now, 0.05);
-    engineGain.gain.setTargetAtTime(0.032 + Math.min(0.025, speedRatio * 0.025), now, 0.06);
-    driftGain.gain.setTargetAtTime(isDrifting ? 0.045 : 0.0001, now, 0.04);
+    engineGain.gain.setTargetAtTime(0.032 + Math.min(0.026, speedRatio * 0.026), now, 0.06);
+    driftGain.gain.setTargetAtTime(isDrifting ? 0.044 : 0.0001, now, 0.04);
   }
 
   function playCountdownBeep(isGo) {
@@ -111,14 +110,18 @@ export function createSoundEngine() {
     setTimeout(() => playTone(880, 0.14, 'triangle', 0.11, 1174.66), 65);
   }
 
-  function playBoostWhoosh(tier = 2) {
-    const startFreq = 220 + tier * 70;
+  function playBoostWhoosh(level = 2) {
+    const startFreq = 220 + level * 75;
     playTone(startFreq, 0.34, 'sawtooth', 0.09, startFreq * 2.15);
     playTone(startFreq * 1.5, 0.28, 'triangle', 0.08, startFreq * 2.6);
   }
 
-  function playOrbLaunch() {
-    playTone(640, 0.18, 'sine', 0.12, 240);
+  function playMissileLaunch() {
+    playTone(720, 0.20, 'sawtooth', 0.11, 260);
+  }
+
+  function playOilDrop() {
+    playTone(260, 0.14, 'sine', 0.10, 140);
   }
 
   function playSpinOut() {
@@ -159,7 +162,8 @@ export function createSoundEngine() {
     playCountdownBeep,
     playItemPickup,
     playBoostWhoosh,
-    playOrbLaunch,
+    playMissileLaunch,
+    playOilDrop,
     playSpinOut,
     playLapChime,
     playFinishFanfare,

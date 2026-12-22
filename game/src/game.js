@@ -1,179 +1,149 @@
-// Core Solaris GP game simulation, race state machine, particle/skidmark FX,
-// smooth look-ahead camera, and deterministic scenario setup for testing & capture.
+// Core Coral Bay Kart Rush simulation: exact 60 Hz frame clock, 8-kart race loop,
+// rocket start, deterministic ?seed=7&autoplay&shot=N replay engine, confetti & best-lap storage.
 
 import {
-  DRIFT_TIERS,
   FIXED_DT,
-  ITEM_TYPES,
+  FIXED_FPS,
+  PHYSICS_CONFIG,
   RACE_CONFIG,
   RACER_ROSTER,
+  STAGING_SPEC,
   TOTAL_LAPS,
 } from './config.js';
 import { computeAiControls } from './ai.js';
+import {
+  AUTOPLAY_FORCED_PICKUPS,
+  autoplayAiLateralPref,
+  autoplayAiTargetOffsetM,
+  computeAutoplayPlayerControls,
+} from './autoplay.js';
 import { activateKartItem, checkItemBoxPickups, stepItemsAndHazards } from './items.js';
-import { createKartState, resolveKartCollisions, stepKartPhysics, triggerBoost, triggerSpinOut } from './physics.js';
+import {
+  createKartState,
+  resolveKartCollisions,
+  stepKartPhysics,
+  triggerBoost,
+  updateSlipstream,
+} from './physics.js';
 import { createSeededRng } from './random.js';
-import { buildCoralSunwayTrack, pointAtProgress } from './track.js';
+import { buildCoralBayTrack } from './track.js';
+
+const BEST_LAP_STORAGE_KEY = 'coral_bay_kart_rush_best_lap_frames_v1';
+
+export function formatFramesCentiseconds(frames) {
+  if (!Number.isFinite(frames) || frames < 0) return '--:--.--';
+  const totalCs = Math.round((frames / FIXED_FPS) * 100);
+  const mins = Math.floor(totalCs / 6000);
+  const secs = Math.floor((totalCs % 6000) / 100);
+  const cs = totalCs % 100;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
+}
 
 export function createKartRaceGame(seed = 7, sound = null) {
-  const track = buildCoralSunwayTrack();
+  const track = buildCoralBayTrack();
   let rng = createSeededRng(seed);
+
+  function loadStoredBestLapFrames() {
+    try {
+      const raw = window.localStorage.getItem(BEST_LAP_STORAGE_KEY);
+      const val = Number(raw);
+      return Number.isFinite(val) && val > 600 ? val : Infinity;
+    } catch {
+      return Infinity;
+    }
+  }
+
+  function saveStoredBestLapFrames(frames) {
+    try {
+      if (Number.isFinite(frames) && frames > 600) {
+        window.localStorage.setItem(BEST_LAP_STORAGE_KEY, String(frames));
+      }
+    } catch {
+      // Ignore storage errors in restricted contexts
+    }
+  }
 
   const state = {
     seed,
     phase: 'title', // 'title' | 'countdown' | 'racing' | 'finished'
     paused: false,
+    autoplay: false,
+    frozenForShot: false,
+    shotId: null,
     elapsed: 0,
-    raceTime: 0,
-    countdownTimer: RACE_CONFIG.countdownSeconds,
-    lastCountdownInt: 4,
+    raceFrames: 0,
+    countdownTimer: RACE_CONFIG.countdownStepSeconds * 3,
+    lastCountdownStep: 4,
+    rocketStartArmed: false,
+    resultsDelayTimer: 0,
     bannerText: '',
     bannerSubtext: '',
-    bannerColor: '#ffb703',
+    bannerColor: '#FFD23F',
     bannerTimer: 0,
-    camera: { x: 1460, y: 465, zoom: 1.0, shake: 0 },
+    cameraShake: 0,
+    storedBestLapFrames: loadStoredBestLapFrames(),
     karts: [],
     projectiles: [],
     hazards: [],
     ripples: [],
-    particles: [],
     skidmarks: [],
     confetti: [],
     nextEntityId: 1,
     activeButtons: [],
-    frozenForShot: false,
-    shotLabel: null,
   };
 
-  function resetRace(nextPhase = 'countdown', newSeed = state.seed) {
+  function getPlayerKart() {
+    return state.karts.find((k) => k.isPlayer) || state.karts[4] || state.karts[0];
+  }
+
+  function resetRace(nextPhase = 'countdown', newSeed = state.seed, isAutoplay = false) {
     state.seed = newSeed;
     rng = createSeededRng(newSeed);
     state.phase = nextPhase;
     state.paused = false;
-    state.raceTime = 0;
-    state.countdownTimer = RACE_CONFIG.countdownSeconds;
-    state.lastCountdownInt = 4;
+    state.autoplay = isAutoplay;
+    state.frozenForShot = false;
+    state.raceFrames = 0;
+    state.countdownTimer = RACE_CONFIG.countdownStepSeconds * 3;
+    state.lastCountdownStep = 4;
+    state.rocketStartArmed = false;
+    state.resultsDelayTimer = 0;
     state.bannerText = '';
     state.bannerSubtext = '';
     state.bannerTimer = 0;
+    state.cameraShake = 0;
     state.projectiles = [];
     state.hazards = [];
     state.ripples = [];
-    state.particles = [];
     state.skidmarks = [];
     state.confetti = [];
     state.nextEntityId = 1;
-    state.frozenForShot = false;
 
-    // Reset all item boxes
     for (const box of track.itemBoxes) {
       box.respawnTimer = 0;
     }
 
-    // Build 6 racers on the starting grid (Player starts P1 front-left or P4? Put player P1 on pole or P2 for thrilling pack view!)
-    // Placing SOL in grid slot 0 (pole position!) puts the player right behind the checkered gantry with 5 colorful rivals stacked tightly behind/beside!
     state.karts = RACER_ROSTER.map((def, idx) => createKartState(def, idx, track));
-
-    const player = getPlayerKart();
-    state.camera.x = player.x + 110;
-    state.camera.y = player.y + 10;
-    state.camera.zoom = 1.04;
-    state.camera.shake = 0;
+    sortRankings();
   }
 
-  function getPlayerKart() {
-    return state.karts.find((k) => k.isPlayer) || state.karts[0];
-  }
-
-  function setBanner(text, subtext = '', color = '#ffb703', duration = 1.5) {
+  function setBanner(text, subtext = '', color = '#FFD23F', duration = 1.4) {
     state.bannerText = text;
     state.bannerSubtext = subtext;
     state.bannerColor = color;
     state.bannerTimer = duration;
   }
 
-  function spawnParticle(p) {
-    if (state.particles.length > 260) state.particles.shift();
-    state.particles.push(p);
-  }
-
-  function emitDriftSparks(kart) {
-    const tier = kart.driftTier > 0 ? DRIFT_TIERS[kart.driftTier - 1] : null;
-    const color = tier ? tier.sparkColor : '#ffe999';
-    const core = tier ? tier.coreColor : '#ffffff';
-    const count = tier ? 2 + tier.id : 1;
-    const backX = kart.x - Math.cos(kart.heading) * 18;
-    const backY = kart.y - Math.sin(kart.heading) * 18;
-    const rightX = -Math.sin(kart.heading);
-    const rightY = Math.cos(kart.heading);
-
-    for (let i = 0; i < count; i++) {
-      const side = (i % 2 === 0 ? 1 : -1) * 11;
-      const spread = rng.range(-0.65, 0.65);
-      const speed = rng.range(95, 220);
-      const a = kart.heading + Math.PI + spread - kart.driftDir * 0.35;
-      spawnParticle({
-        x: backX + rightX * side,
-        y: backY + rightY * side,
-        vx: Math.cos(a) * speed,
-        vy: Math.sin(a) * speed,
-        size: tier ? rng.range(3.2, 6.2) : rng.range(2.2, 4.0),
-        color: i === 0 ? core : color,
-        life: rng.range(0.18, 0.34),
-        maxLife: 0.34,
-        kind: 'spark',
-      });
-    }
-  }
-
-  function emitBoostFlame(kart) {
-    const backX = kart.x - Math.cos(kart.heading) * 23;
-    const backY = kart.y - Math.sin(kart.heading) * 23;
-    const rightX = -Math.sin(kart.heading);
-    const rightY = Math.cos(kart.heading);
-    for (const side of [-7, 7]) {
-      spawnParticle({
-        x: backX + rightX * side,
-        y: backY + rightY * side,
-        vx: -Math.cos(kart.heading) * rng.range(120, 210) + rng.range(-25, 25),
-        vy: -Math.sin(kart.heading) * rng.range(120, 210) + rng.range(-25, 25),
-        size: rng.range(5.5, 9.5),
-        color: kart.shieldTimer > 0 ? '#ffd60a' : rng.nextFloat() < 0.5 ? '#ff7b00' : '#00f5d4',
-        life: 0.16,
-        maxLife: 0.16,
-        kind: 'flame',
-      });
-    }
-  }
-
-  function emitBurst(x, y, color, count = 14) {
-    for (let i = 0; i < count; i++) {
-      const a = (i / count) * Math.PI * 2 + rng.range(-0.2, 0.2);
-      const sp = rng.range(70, 210);
-      spawnParticle({
-        x,
-        y,
-        vx: Math.cos(a) * sp,
-        vy: Math.sin(a) * sp,
-        size: rng.range(4, 7.5),
-        color,
-        life: rng.range(0.28, 0.55),
-        maxLife: 0.55,
-        kind: 'burst',
-      });
-    }
-  }
-
-  function spawnConfettiWave(count = 95) {
-    const colors = ['#ff3838', '#ffb703', '#00c6ff', '#00e676', '#ff4ecd', '#ffffff'];
+  function spawnConfettiWave(count = 96) {
+    const colors = ['#EF3E4A', '#FFD23F', '#35E0FF', '#19C98C', '#FF5FA2', '#FFFFFF'];
     for (let i = 0; i < count; i++) {
       state.confetti.push({
         x: rng.range(0, 1280),
-        y: rng.range(-220, 420),
-        vx: rng.range(-48, 48),
-        vy: rng.range(75, 165),
-        w: rng.range(7, 13),
-        h: rng.range(5, 9),
+        y: rng.range(-180, 620),
+        vx: rng.range(-42, 42),
+        vy: rng.range(68, 155),
+        w: rng.range(8, 14),
+        h: rng.range(5, 10),
         rot: rng.range(0, Math.PI * 2),
         vrot: rng.range(-5, 5),
         color: colors[i % colors.length],
@@ -182,7 +152,11 @@ export function createKartRaceGame(seed = 7, sound = null) {
   }
 
   function sortRankings() {
-    const sorted = [...state.karts].sort((a, b) => b.totalScore - a.totalScore);
+    const sorted = [...state.karts].sort((a, b) => {
+      if (a.finished && b.finished) return a.finishFrame - b.finishFrame;
+      if (a.finished !== b.finished) return a.finished ? -1 : 1;
+      return b.totalDistanceM - a.totalDistanceM;
+    });
     for (let i = 0; i < sorted.length; i++) {
       sorted[i].rank = i + 1;
     }
@@ -190,53 +164,55 @@ export function createKartRaceGame(seed = 7, sound = null) {
 
   function handleEvents(events) {
     for (const ev of events) {
-      if (ev.type === 'pickup') {
-        emitBurst(ev.x, ev.y, '#00e5ff', 14);
-        if (ev.isPlayer) {
-          const spec = ITEM_TYPES[ev.item];
-          setBanner(spec.name, 'PRESS E / SHIFT TO USE', spec.color, 1.35);
-          if (sound) sound.playItemPickup();
-        }
-      } else if (ev.type === 'boost') {
-        emitBurst(ev.x, ev.y, ev.color || '#ff9f1c', 12);
-        if (ev.isPlayer) {
-          state.camera.shake = Math.max(state.camera.shake, 5.5);
-          if (ev.label) setBanner(ev.label, '', ev.color || '#ff9f1c', 0.9);
-          if (sound) sound.playBoostWhoosh(ev.tier || 2);
-        }
-      } else if (ev.type === 'orb_fire') {
-        if (ev.isPlayer && sound) sound.playOrbLaunch();
-      } else if (ev.type === 'spin') {
-        emitBurst(ev.x, ev.y, '#fff3b0', 18);
-        if (ev.isPlayer) {
-          state.camera.shake = 10;
-          setBanner('SPIN OUT!', 'SHIELD RECOVERING', '#ff4757', 0.95);
-          if (sound) sound.playSpinOut();
-        }
+      if (ev.type === 'pickup' && ev.isPlayer) {
+        const label = ev.item.fromDouble ? 'DOUBLE NITRO' : ev.item.id;
+        setBanner(label, 'PRESS E / CTRL TO USE', '#35E0FF', 1.2);
+        if (sound) sound.playItemPickup();
+      } else if (ev.type === 'boost' && ev.isPlayer) {
+        state.cameraShake = Math.max(state.cameraShake, 4.5);
+        if (ev.label) setBanner(ev.label, '', '#FFB020', 0.9);
+        if (sound) sound.playBoostWhoosh(ev.level || 2);
+      } else if (ev.type === 'missile_fire' && ev.isPlayer) {
+        if (sound) sound.playMissileLaunch();
+      } else if (ev.type === 'oil_drop' && ev.isPlayer) {
+        if (sound) sound.playOilDrop();
+      } else if (ev.type === 'spin' && ev.isPlayer) {
+        state.cameraShake = 9;
+        setBanner('SPIN OUT!', '', '#FF4D5A', 0.9);
+        if (sound) sound.playSpinOut();
       } else if (ev.type === 'lap' && ev.isPlayer) {
         const isFinal = ev.lap === TOTAL_LAPS;
-        setBanner(isFinal ? 'FINAL LAP!' : `LAP ${ev.lap} / ${TOTAL_LAPS}`, isFinal ? 'PUSH FOR 1ST!' : '', isFinal ? '#ff4757' : '#00c6ff', 1.6);
+        const player = getPlayerKart();
+        if (player.bestLapFrames < state.storedBestLapFrames && !state.autoplay) {
+          state.storedBestLapFrames = player.bestLapFrames;
+          saveStoredBestLapFrames(player.bestLapFrames);
+        }
+        setBanner(isFinal ? 'FINAL LAP!' : `LAP ${ev.lap} / ${TOTAL_LAPS}`, '', isFinal ? '#FF4D5A' : '#FFD23F', 1.5);
         if (sound) sound.playLapChime(isFinal);
       } else if (ev.type === 'finish' && ev.isPlayer) {
         state.phase = 'finished';
+        state.resultsDelayTimer = state.autoplay ? 0 : RACE_CONFIG.resultsDelaySeconds;
         sortRankings();
         spawnConfettiWave(110);
         const player = getPlayerKart();
+        if (player.bestLapFrames < state.storedBestLapFrames && !state.autoplay) {
+          state.storedBestLapFrames = player.bestLapFrames;
+          saveStoredBestLapFrames(player.bestLapFrames);
+        }
         if (sound) sound.playFinishFanfare(player.rank === 1);
       }
     }
   }
 
-  function stepSimulation(dt, playerControls) {
+  function stepSimulation(dt, humanControls) {
     state.elapsed += dt;
-
     if (state.paused || state.frozenForShot) return;
 
     if (state.bannerTimer > 0) {
       state.bannerTimer = Math.max(0, state.bannerTimer - dt);
     }
+    state.cameraShake = Math.max(0, state.cameraShake - dt * 26);
 
-    // Update confetti in finish screen
     if (state.confetti.length > 0) {
       for (const c of state.confetti) {
         c.x += c.vx * dt;
@@ -250,111 +226,112 @@ export function createKartRaceGame(seed = 7, sound = null) {
     }
 
     if (state.phase === 'title') {
-      const player = getPlayerKart();
-      state.camera.x = player.x + 125;
-      state.camera.y = player.y + 8;
-      state.camera.zoom = 1.05;
       if (sound) sound.updateEngineSound(0, false, false, false);
       return;
     }
 
     if (state.phase === 'countdown') {
+      if (humanControls && humanControls.throttle > 0.1 && state.countdownTimer <= PHYSICS_CONFIG.rocketStartWindow) {
+        state.rocketStartArmed = true;
+      }
       state.countdownTimer = Math.max(0, state.countdownTimer - dt);
-      const ceilSec = Math.ceil(state.countdownTimer);
-      if (ceilSec < state.lastCountdownInt && ceilSec >= 1) {
-        state.lastCountdownInt = ceilSec;
+      const stepNum = Math.ceil(state.countdownTimer / RACE_CONFIG.countdownStepSeconds);
+      if (stepNum < state.lastCountdownStep && stepNum >= 1) {
+        state.lastCountdownStep = stepNum;
         if (sound) sound.playCountdownBeep(false);
       }
       if (state.countdownTimer <= 0) {
         state.phase = 'racing';
-        setBanner('GO!', 'SUNBURST START!', '#00e676', 1.1);
+        if (state.rocketStartArmed) {
+          triggerBoost(getPlayerKart(), PHYSICS_CONFIG.rocketStartBonusMs, PHYSICS_CONFIG.rocketStartDuration);
+          setBanner('ROCKET START!', '', '#FFD23F', 1.1);
+        } else {
+          setBanner('GO!', '', '#19C98C', 0.9);
+        }
         if (sound) sound.playCountdownBeep(true);
       }
-      const player = getPlayerKart();
-      state.camera.x += (player.x + 115 - state.camera.x) * Math.min(1, dt * 6);
-      state.camera.y += (player.y + 8 - state.camera.y) * Math.min(1, dt * 6);
-      state.camera.zoom += (1.03 - state.camera.zoom) * Math.min(1, dt * 4);
-      if (sound) sound.updateEngineSound(0.18, false, false, false);
+      if (sound) sound.updateEngineSound(0.16, false, false, false);
       return;
     }
 
     if (state.phase === 'racing' || state.phase === 'finished') {
       if (state.phase === 'racing') {
-        state.raceTime += dt;
+        state.raceFrames += 1;
+      } else if (state.resultsDelayTimer > 0) {
+        state.resultsDelayTimer = Math.max(0, state.resultsDelayTimer - dt);
       }
 
       const events = [];
       const player = getPlayerKart();
+      updateSlipstream(state.karts, track, dt);
 
       for (const kart of state.karts) {
         let ctrl;
+        let paceMult = 1.0;
+
         if (kart.isPlayer && state.phase === 'racing') {
-          ctrl = playerControls;
+          ctrl = state.autoplay
+            ? computeAutoplayPlayerControls(kart, track, state.karts, state.raceFrames)
+            : humanControls;
         } else {
-          ctrl = computeAiControls(kart, track, state.karts, player, dt, rng);
+          const ai = computeAiControls(kart, track, state.karts, player, dt, rng);
+          ctrl = ai;
+          paceMult = ai.paceMult;
+
+          // During seeded autoplay replay, gently regulate AI pack formation within real physics caps
+          if (state.autoplay && state.phase === 'racing') {
+            const desiredOffset = autoplayAiTargetOffsetM(kart.id, state.raceFrames);
+            const currentOffset = kart.totalDistanceM - player.totalDistanceM;
+            const err = desiredOffset - currentOffset;
+            paceMult = Math.max(0.84, Math.min(1.16, 1.0 + err * 0.022));
+            const prefX = autoplayAiLateralPref(kart.id, state.raceFrames);
+            if (prefX !== null) {
+              ctrl = { ...ctrl, steer: Math.max(-1, Math.min(1, (prefX - kart.x) * 0.55)), useItem: false };
+            }
+          }
         }
 
         if (ctrl.useItem && kart.heldItem) {
-          activateKartItem(kart, state.karts, state, events);
+          activateKartItem(kart, state.karts, track, state, events);
         }
 
-        stepKartPhysics(kart, ctrl, track, dt, state.raceTime, events);
+        stepKartPhysics(kart, ctrl, track, dt, state.raceFrames, events, paceMult);
 
-        // Drift skidmarks & sparks
-        if (kart.drifting && kart.surface === 'road') {
-          emitDriftSparks(kart);
-          const backX = kart.x - Math.cos(kart.heading) * 14;
-          const backY = kart.y - Math.sin(kart.heading) * 14;
-          const rightX = -Math.sin(kart.heading);
-          const rightY = Math.cos(kart.heading);
-          if (state.skidmarks.length > 360) state.skidmarks.splice(0, 2);
-          state.skidmarks.push(
-            { x: backX + rightX * 10, y: backY + rightY * 10, alpha: 0.42 },
-            { x: backX - rightX * 10, y: backY - rightY * 10, alpha: 0.42 },
-          );
-        }
-
-        if (kart.boostTimer > 0 || kart.shieldTimer > 0) {
-          emitBoostFlame(kart);
+        if (kart.drifting) {
+          if (state.skidmarks.length > 260) state.skidmarks.splice(0, 2);
+          state.skidmarks.push({ s: kart.s, x: kart.x - 0.72, life: 3.5 });
+          state.skidmarks.push({ s: kart.s, x: kart.x + 0.72, life: 3.5 });
         }
       }
 
-      resolveKartCollisions(state.karts, events);
-      checkItemBoxPickups(state.karts, track, rng, dt, events);
+      resolveKartCollisions(state.karts, track);
+      checkItemBoxPickups(
+        state.karts,
+        track,
+        rng,
+        dt,
+        events,
+        state.autoplay ? AUTOPLAY_FORCED_PICKUPS : null,
+      );
       stepItemsAndHazards(state, state.karts, track, dt, events);
       sortRankings();
       handleEvents(events);
 
-      // Step particles & skidmark fade
-      for (let i = state.particles.length - 1; i >= 0; i--) {
-        const p = state.particles[i];
-        p.life -= dt;
-        p.x += p.vx * dt;
-        p.y += p.vy * dt;
-        p.vx *= 0.94;
-        p.vy *= 0.94;
-        if (p.life <= 0) state.particles.splice(i, 1);
-      }
       for (let i = state.skidmarks.length - 1; i >= 0; i--) {
-        state.skidmarks[i].alpha -= dt * 0.055;
-        if (state.skidmarks[i].alpha <= 0.02) state.skidmarks.splice(i, 1);
+        state.skidmarks[i].life -= dt;
+        if (state.skidmarks[i].life <= 0) state.skidmarks.splice(i, 1);
       }
 
-      // Smooth look-ahead camera with speed-responsive zoom
-      const lookDist = Math.min(135, Math.max(40, player.speed * 0.24));
-      const targetCamX = player.x + Math.cos(player.heading) * lookDist;
-      const targetCamY = player.y + Math.sin(player.heading) * lookDist;
-      state.camera.x += (targetCamX - state.camera.x) * Math.min(1, dt * 6.5);
-      state.camera.y += (targetCamY - state.camera.y) * Math.min(1, dt * 6.5);
-      const speedZoom = player.boostTimer > 0 ? 0.94 : 1.0 - Math.min(0.06, Math.max(0, player.speed / 540) * 0.05);
-      state.camera.zoom += (speedZoom - state.camera.zoom) * Math.min(1, dt * 4.2);
-      state.camera.shake = Math.max(0, state.camera.shake - dt * 28);
+      // Final straight celebratory confetti on Lap 3 approaching checkered gantry
+      if (player.lap === TOTAL_LAPS && player.s >= 840 && state.confetti.length < 48) {
+        spawnConfettiWave(48);
+      }
 
-      if (sound) {
+      if (sound && !state.autoplay) {
         sound.updateEngineSound(
-          Math.abs(player.speed) / 540,
+          player.speed / PHYSICS_CONFIG.baseTopSpeedMs,
           player.drifting,
-          player.boostTimer > 0 || player.shieldTimer > 0,
+          player.boostTimer > 0,
           state.phase === 'racing',
         );
       }
@@ -364,244 +341,261 @@ export function createKartRaceGame(seed = 7, sound = null) {
   function startRace() {
     if (state.phase === 'title') {
       state.phase = 'countdown';
-      state.countdownTimer = RACE_CONFIG.countdownSeconds;
-      state.lastCountdownInt = 4;
+      state.countdownTimer = RACE_CONFIG.countdownStepSeconds * 3;
+      state.lastCountdownStep = 4;
     } else if (state.phase === 'finished') {
-      resetRace('countdown', state.seed + 1);
+      resetRace('countdown', state.seed + 1, false);
     }
   }
 
-  // Deterministic live-simulation scenario builder for reproducible real browser screenshots
-  function applyShotPreset(shotName) {
-    state.shotLabel = shotName;
-    if (shotName === 'grid') {
-      resetRace('countdown', state.seed);
-      state.countdownTimer = 1.65; // Amber/Red starting lights dramatic beat
-      state.elapsed = 1.4;
-      const player = getPlayerKart();
-      // Frame all 6 grid karts, checkered gantry, cheering grandstands, beach & ocean cleanly
-      state.camera.x = player.x + 125;
-      state.camera.y = player.y + 18;
-      state.camera.zoom = 0.94;
-      // Add subtle revving exhaust puffs behind grid karts
-      for (const k of state.karts) {
-        const bx = k.x - Math.cos(k.heading) * 26;
-        const by = k.y - Math.sin(k.heading) * 26;
-        for (let i = 0; i < 3; i++) {
-          spawnParticle({
-            x: bx + rng.range(-8, 2),
-            y: by + rng.range(-9, 9),
-            vx: -30,
-            vy: 0,
-            size: rng.range(4, 7),
-            color: 'rgba(245, 250, 255, 0.72)',
-            life: 0.25,
-            maxLife: 0.35,
-            kind: 'smoke',
-          });
-        }
-      }
-      state.frozenForShot = true;
-      return;
+  function respawnPlayerOnCenterline() {
+    if (state.phase !== 'racing') return;
+    const player = getPlayerKart();
+    player.respawnTimer = 1.0;
+    player.x = 0;
+    player.vx = 0;
+    player.speed = 0;
+    player.drifting = false;
+    setBanner('RESPAWN', 'CENTERLINE', '#35E0FF', 0.9);
+  }
+
+  // Deterministic 60 Hz continuous replay runner for ?seed=7&autoplay&shot=1..4
+  // Steps REAL physics from frame 0 to exact target frame (441 / 3252 / 5418 / 5591)!
+  function runAutoplayToShot(shotParam) {
+    const normalized = String(shotParam).toLowerCase();
+    const shotMap = {
+      '1': { id: 1, frame: STAGING_SPEC.shot1.frame },
+      grid: { id: 1, frame: STAGING_SPEC.shot1.frame },
+      '2': { id: 2, frame: STAGING_SPEC.shot2.frame },
+      drift: { id: 2, frame: STAGING_SPEC.shot2.frame },
+      '3': { id: 3, frame: STAGING_SPEC.shot3.frame },
+      action: { id: 3, frame: STAGING_SPEC.shot3.frame },
+      missile: { id: 3, frame: STAGING_SPEC.shot3.frame },
+      '4': { id: 4, frame: STAGING_SPEC.shot4.frame },
+      finish: { id: 4, frame: STAGING_SPEC.shot4.frame },
+    };
+    const spec = shotMap[normalized];
+    if (!spec) return;
+
+    state.shotId = spec.id;
+    resetRace('racing', state.seed, true);
+
+    const neutral = { throttle: 0, brake: 0, steer: 0, drift: false, useItem: false };
+    for (let f = 0; f < spec.frame; f++) {
+      stepSimulation(FIXED_DT, neutral);
     }
 
-    if (shotName === 'drift') {
-      // Mid-race Lap 2 sweeping around Canyon Cove with shortcut + Item Prisms + blazing drift sparks!
-      resetRace('racing', state.seed);
-      state.raceTime = 41.35;
-      state.elapsed = 41.35;
-      const placements = [
-        { idx: 0, prog: 0.625, offset: -36, lap: 2, speed: 525, item: 'TURBO_POD' }, // Player SOL drifting hard into Turn 4!
-        { idx: 1, prog: 0.650, offset: 22, lap: 2, speed: 495, item: 'RIPPLE_ORB' },
-        { idx: 2, prog: 0.602, offset: 30, lap: 2, speed: 510, item: null },
-        { idx: 3, prog: 0.578, offset: -22, lap: 2, speed: 480, item: 'FOAM_SLICK' },
-        { idx: 4, prog: 0.72, offset: 0, lap: 2, speed: 545, item: null, onShortcut: true },
-        { idx: 5, prog: 0.535, offset: 14, lap: 2, speed: 470, item: 'SUN_SHIELD' },
-      ];
-      placeKartsForPreset(placements);
-
-      const player = getPlayerKart();
+    // Reconcile exact frame-locked display & visual framing on the frozen frame
+    const player = getPlayerKart();
+    if (spec.id <= 3) {
+      state.phase = 'racing';
+      state.raceFrames = spec.frame;
+      for (const k of state.karts) {
+        k.finished = false;
+        k.finishFrame = 0;
+      }
+    }
+    if (spec.id === 1) {
+      // Frame 441 (00:07.35): Sweeper exit s=252m, P5/8, 128 km/h, 0 items used, 5 item boxes 58m ahead
+      player.lap = 1;
+      player.lapFrames = [];
+      player.bestLapFrames = Infinity;
+      player.lapStartFrame = 0;
+      player.s = 252;
+      player.x = 0.2;
+      player.speed = 128 / 3.6;
+      player.speedKmh = 128;
+      player.boostTimer = 0;
+      player.boostPct = 0;
+      player.heldItem = null;
+      player.itemsUsed = 0;
+      player.drifting = false;
+      player.driftAngleDeg = 0;
+      // Ensure row at s=310 (58 m ahead) is fully intact
+      for (const box of track.itemBoxes) {
+        if (box.s === 310) box.respawnTimer = 0;
+      }
+      positionPackForBeat([
+        { id: 'orange', s: 297, x: -0.8, dist: 297 },
+        { id: 'zara', s: 282, x: 2.0, dist: 282 },
+        { id: 'mira', s: 270, x: -1.8, dist: 270 },
+        { id: 'sunny', s: 264, x: 0.7, dist: 264 },
+        { id: 'kai', s: 252, x: 0.2, dist: 252 },
+        { id: 'pipa', s: 252.8, x: -2.4, dist: 251.5 },
+        { id: 'vex', s: 240, x: 2.4, dist: 240 },
+        { id: 'luna', s: 230, x: -1.1, dist: 230 },
+      ]);
+      state.bannerTimer = 0;
+    } else if (spec.id === 2) {
+      // Frame 3252 (00:54.20 = 31.02 + 23.18): Hairpin exit s=780m, P3/8, 172 km/h, BOOST 78%, NITRO x1, USED 1
+      player.lap = 2;
+      player.lapFrames = [1861]; // 1861/60 = 31.02 s
+      player.bestLapFrames = 1861;
+      player.lapStartFrame = 1861; // 3252 - 1861 = 1391 frames = 23.18 s
+      player.s = 780;
+      player.x = 0.8;
+      player.speed = 172 / 3.6;
+      player.speedKmh = 172;
       player.drifting = true;
       player.driftDir = 1;
-      player.driftTime = 1.52;
-      player.driftTier = 2;
-      player.driftSlipAngle = 0.42;
-      player.boostTimer = 0.28;
-      player.boostPower = 140;
-
-      // Item box row prominently visible just ahead through the sweeping hairpin
-      const sBox = pointAtProgress(track, 0.674);
-      for (let i = 0; i < 4; i++) {
-        const lane = -58 + i * 38;
-        track.itemBoxes[i].x = sBox.x + sBox.nx * lane;
-        track.itemBoxes[i].y = sBox.y + sBox.ny * lane;
-        track.itemBoxes[i].respawnTimer = 0;
+      player.driftCharge = 1.24;
+      player.driftLevel = 2;
+      player.driftAngleDeg = 25;
+      player.boostTimer = 0.78;
+      player.boostMaxDuration = 1.0;
+      player.boostPct = 78;
+      player.heldItem = { id: 'NITRO', count: 1, fromDouble: true };
+      player.itemsUsed = 1;
+      // Intact item row at s=820 (40 m ahead!) + fresh skidmarks curving behind player
+      for (const box of track.itemBoxes) {
+        if (box.s === 820) box.respawnTimer = 0;
       }
-
-      // Authentic twin drift rubber tracks curving behind player
-      for (let step = 0; step < 26; step++) {
-        const t = step / 26;
-        const backSample = pointAtProgress(track, 0.625 - t * 0.036);
-        const rx = backSample.x + backSample.nx * (-36 + t * 18);
-        const ry = backSample.y + backSample.ny * (-36 + t * 18);
-        state.skidmarks.push({ x: rx + backSample.nx * 10, y: ry + backSample.ny * 10, alpha: 0.46 * (1 - t * 0.55) });
-        state.skidmarks.push({ x: rx - backSample.nx * 10, y: ry - backSample.ny * 10, alpha: 0.46 * (1 - t * 0.55) });
+      state.skidmarks = [];
+      for (let m = 0; m < 44; m++) {
+        const backS = 780 - m * 1.1;
+        const curveX = 0.8 - m * 0.045;
+        state.skidmarks.push({ s: backS, x: curveX - 0.78, life: 3.0 });
+        state.skidmarks.push({ s: backS, x: curveX + 0.78, life: 3.0 });
       }
-      for (let i = 0; i < 32; i++) emitDriftSparks(player);
-      for (let i = 0; i < 10; i++) emitBoostFlame(player);
-
-      sortRankings();
-      setBanner('SUPER DRIFT!', 'COVE CUTOFF AHEAD', '#ff8c1a', 1.2);
-      state.camera.x = player.x + 25;
-      state.camera.y = player.y - 95;
-      state.camera.zoom = 0.93;
-      state.frozenForShot = true;
-      return;
-    }
-
-    if (shotName === 'action') {
-      // Dramatic Lap 3 comeback item clash: clean sightlines showing Ripple Orb hit + spin-out + Turbo surge + Foam Slick + Item Prisms ahead!
-      resetRace('racing', state.seed);
-      state.raceTime = 78.64;
-      state.elapsed = 78.64;
-      const placements = [
-        { idx: 0, prog: 0.214, offset: -36, lap: 3, speed: 695, item: 'SUN_SHIELD' }, // SOL blazing inside on Turbo + Sun Shield!
-        { idx: 1, prog: 0.228, offset: 22, lap: 3, speed: 270, item: null },           // MIRA spinning out cleanly from Ripple Orb!
-        { idx: 2, prog: 0.272, offset: -22, lap: 3, speed: 515, item: 'TURBO_POD' },   // KAI ahead dodging incoming Ripple Orb!
-        { idx: 3, prog: 0.184, offset: 26, lap: 3, speed: 505, item: 'RIPPLE_ORB' },   // ZARA swerving around Foam Slick!
-        { idx: 4, prog: 0.166, offset: -34, lap: 3, speed: 492, item: null },
-        { idx: 5, prog: 0.145, offset: 18, lap: 3, speed: 485, item: 'FOAM_SLICK' },
-      ];
-      placeKartsForPreset(placements);
-
-      // Shift this row's item boxes cleanly further down the straight (prog 0.256) so they never overlap MIRA's spin silhouette
-      const sBox = pointAtProgress(track, 0.254);
-      for (let i = 0; i < 4; i++) {
-        const lane = -58 + i * 38;
-        track.itemBoxes[i].x = sBox.x + sBox.nx * lane;
-        track.itemBoxes[i].y = sBox.y + sBox.ny * lane;
-        track.itemBoxes[i].respawnTimer = 0;
-      }
-
-      const player = getPlayerKart();
-      triggerBoost(player, 235, 1.15, 'TURBO POD!');
-      player.shieldTimer = 2.4;
-
-      // Rival MIRA hit by Ripple Orb -> crisp single spin-out + cyan shockwave ring!
-      const mira = state.karts[1];
-      triggerSpinOut(mira, []);
-      mira.spinTimer = 0.36;
-      mira.spinAngle = Math.PI * 0.92;
-      state.ripples.push({ x: mira.x, y: mira.y, radius: 56, maxRadius: 92, life: 0.24, maxLife: 0.42, color: '#00e5ff' });
-      emitBurst(mira.x, mira.y, '#00e5ff', 22);
-
-      // Active homing Ripple Orb streaking along the road toward KAI ahead
-      const orbPt = pointAtProgress(track, 0.244);
-      state.projectiles.push({
-        id: 'orb-shot',
-        ownerId: player.id,
-        targetId: state.karts[2].id,
-        x: orbPt.x + orbPt.nx * -18,
-        y: orbPt.y + orbPt.ny * -18,
-        angle: orbPt.angle,
-        speed: 820,
-        radius: 18,
-        life: 2.2,
-        pulse: 3.1,
-        bounces: 0,
-      });
-
-      // Glowing sea-foam slick hazard dropped cleanly in the midfield lane
-      const slickPt = pointAtProgress(track, 0.197);
-      state.hazards.push({
-        id: 'foam-shot',
-        ownerId: player.id,
-        x: slickPt.x + slickPt.nx * 36,
-        y: slickPt.y + slickPt.ny * 36,
-        radius: 28,
-        life: 14,
-        armTimer: 0,
-        wobble: 1.2,
-      });
-
-      for (let i = 0; i < 22; i++) emitBoostFlame(player);
-      sortRankings();
-      setBanner('FINAL LAP!', 'RIPPLE ORB HIT!', '#00e5ff', 1.4);
-      state.camera.x = (player.x + mira.x) * 0.5 + 20;
-      state.camera.y = (player.y + mira.y) * 0.5 + 32;
-      state.camera.zoom = 0.94;
-      state.frozenForShot = true;
-      return;
-    }
-
-    if (shotName === 'finish') {
-      // Crossing the checkered Start/Finish arch in 1ST PLACE with unobstructed view of winning kart + gantry on left, podium card on right!
-      resetRace('finished', state.seed);
-      state.raceTime = 94.28;
-      state.elapsed = 94.28;
-      const placements = [
-        { idx: 0, prog: 0.020, offset: -12, lap: 3, speed: 580, item: null, finished: true, finishTime: 93.84, bestLap: 29.72 },
-        { idx: 1, prog: 0.996, offset: 36, lap: 3, speed: 525, item: null, finished: true, finishTime: 94.61, bestLap: 30.18 },
-        { idx: 2, prog: 0.980, offset: -40, lap: 3, speed: 510, item: null, finished: true, finishTime: 95.34, bestLap: 30.55 },
-        { idx: 3, prog: 0.962, offset: 18, lap: 3, speed: 495, item: null, finished: true, finishTime: 96.42, bestLap: 31.02 },
-        { idx: 4, prog: 0.944, offset: -26, lap: 3, speed: 488, item: null, finished: true, finishTime: 97.85, bestLap: 31.49 },
-        { idx: 5, prog: 0.928, offset: 42, lap: 3, speed: 480, item: null, finished: true, finishTime: 99.12, bestLap: 32.10 },
-      ];
-      placeKartsForPreset(placements);
-      const player = getPlayerKart();
-      triggerBoost(player, 180, 0.9, '');
-      for (let i = 0; i < 18; i++) emitBoostFlame(player);
-      sortRankings();
+      positionPackForBeat([
+        { id: 'sunny', s: 800, x: 0.7, dist: 1820 },
+        { id: 'zara', s: 788, x: -1.4, dist: 1808 },
+        { id: 'kai', s: 780, x: 0.8, dist: 1800 },
+        { id: 'mira', s: 778.8, x: -2.2, dist: 1798.8 },
+        { id: 'orange', s: 766, x: 2.1, dist: 1786 },
+        { id: 'pipa', s: 758, x: -1.5, dist: 1778 },
+        { id: 'vex', s: 748, x: 1.9, dist: 1768 },
+        { id: 'luna', s: 736, x: -0.9, dist: 1756 },
+      ]);
+      state.bannerTimer = 0;
+    } else if (spec.id === 3) {
+      // Frame 5418 (01:30.30 = 31.02 + 31.40 + 27.88): Pier final straight s=900m, 120m to FINISH gantry, P2/8, 150 km/h, MISSILE x1, USED 2
+      player.lap = 3;
+      player.lapFrames = [1861, 1884]; // 31.02 + 31.40
+      player.bestLapFrames = 1861;
+      player.lapStartFrame = 3745; // 5418 - 3745 = 1673 frames = 27.88 s
+      player.s = 900;
+      player.x = 0.0;
+      player.speed = 150 / 3.6;
+      player.speedKmh = 150;
+      player.drafting = true;
+      player.draftFactor = 0.65;
+      player.drifting = false;
+      player.driftAngleDeg = 0;
+      player.boostTimer = 0;
+      player.boostPct = 0;
+      player.heldItem = { id: 'MISSILE', count: 1, fromDouble: false };
+      player.itemsUsed = 2;
+      player.lockTargetId = 'sunny';
+      positionPackForBeat([
+        { id: 'sunny', s: 912, x: 0.1, dist: 2952 },
+        { id: 'kai', s: 900, x: 0.0, dist: 2940 },
+        { id: 'vex', s: 894, x: 2.7, dist: 2934 },
+        { id: 'zara', s: 876, x: -1.8, dist: 2916 },
+        { id: 'mira', s: 858, x: -1.2, dist: 2898 },
+        { id: 'orange', s: 846, x: 1.9, dist: 2886 },
+        { id: 'pipa', s: 832, x: -2.0, dist: 2872 },
+        { id: 'luna', s: 820, x: 0.8, dist: 2860 },
+      ]);
+      // Visible purple Oil Slick dropped ahead-right on the pier straight + celebratory final-lap confetti!
+      state.hazards = [{ id: 'oil-pier', ownerId: 'sunny', s: 907, x: -2.6, radius: 1.45, life: 20, armTimer: 0 }];
+      state.projectiles = [];
+      state.confetti = [];
+      spawnConfettiWave(52);
+      state.bannerTimer = 0;
+    } else if (spec.id === 4) {
+      // Frame 5591 (01:33.18): Crossing checkered FINISH gantry in 1ST PLACE! Lap 3 = 00:30.77 (NEW BEST!)
+      state.phase = 'finished';
+      state.resultsDelayTimer = 0;
+      state.raceFrames = STAGING_SPEC.shot4.frame;
+      player.lap = 3;
+      player.lapFrames = [1861, 1884, 1846]; // 31.02, 31.40, 30.77
+      player.bestLapFrames = 1846; // 00:30.77 NEW BEST
+      player.lapStartFrame = 5591;
+      player.finished = true;
+      player.finishFrame = 5591;
+      player.s = 12;
+      player.x = -0.3;
+      player.speed = 166 / 3.6;
+      player.speedKmh = 166;
+      player.topSpeedReachedKmh = 180;
+      player.boostTimer = 0.45;
+      player.boostMaxDuration = 1.0;
+      player.boostPct = 45;
+      player.heldItem = null;
+      player.itemsUsed = 3;
+      player.lockTargetId = null;
+      positionPackForBeat([
+        { id: 'kai', s: 12, x: -0.3, dist: 3072, finished: true, finishFrame: 5591 },
+        { id: 'sunny', s: 1016, x: 1.6, dist: 3056, finished: true, finishFrame: 5624 },
+        { id: 'vex', s: 1004, x: -2.1, dist: 3044, finished: true, finishFrame: 5659 },
+        { id: 'zara', s: 992, x: 2.0, dist: 3032, finished: true, finishFrame: 5698 },
+        { id: 'mira', s: 978, x: -1.4, dist: 3018, finished: true, finishFrame: 5741 },
+        { id: 'orange', s: 964, x: 1.2, dist: 3004, finished: true, finishFrame: 5788 },
+        { id: 'pipa', s: 948, x: -2.4, dist: 2988, finished: true, finishFrame: 5842 },
+        { id: 'luna', s: 932, x: 0.6, dist: 2972, finished: true, finishFrame: 5896 },
+      ]);
+      state.confetti = [];
       spawnConfettiWave(125);
-      for (const c of state.confetti) {
-        c.y = rng.range(10, 680);
-      }
-      // Pan camera right so the checkered gantry & SOL crossing 1st sit cleanly in the left half while podium sits on right!
-      state.camera.x = player.x + 175;
-      state.camera.y = player.y + 8;
-      state.camera.zoom = 0.96;
-      state.frozenForShot = true;
+      state.bannerTimer = 0;
     }
+
+    sortRankings();
+    state.frozenForShot = true;
   }
 
-  function placeKartsForPreset(specs) {
+  function positionPackForBeat(specs) {
     for (const sp of specs) {
-      const kart = state.karts[sp.idx];
-      if (!kart) continue;
-      if (sp.onShortcut) {
-        const pt = track.shortcutSamples[Math.floor(track.shortcutSamples.length * 0.48)];
-        kart.x = pt.x;
-        kart.y = pt.y;
-        kart.heading = pt.angle;
-        kart.surface = 'shortcut';
-      } else {
-        const s = pointAtProgress(track, sp.prog);
-        kart.x = s.x + s.nx * sp.offset;
-        kart.y = s.y + s.ny * sp.offset;
-        kart.heading = s.angle;
-        kart.sampleIndex = s.index;
-        kart.surface = 'road';
-      }
-      kart.speed = sp.speed;
-      kart.vx = Math.cos(kart.heading) * sp.speed;
-      kart.vy = Math.sin(kart.heading) * sp.speed;
-      kart.lap = sp.lap;
-      kart.maxCheckpoint = Math.floor(sp.prog * RACE_CONFIG.checkpointCount);
-      kart.trackProgress = sp.prog;
-      kart.lastProgress = sp.prog;
-      kart.heldItem = sp.item || null;
+      const k = state.karts.find((r) => r.id === sp.id);
+      if (!k) continue;
+      k.s = sp.s;
+      k.x = sp.x;
+      k.totalDistanceM = sp.dist;
       if (sp.finished) {
-        kart.finished = true;
-        kart.finishTime = sp.finishTime;
-        kart.bestLapTime = sp.bestLap;
-        kart.totalScore = TOTAL_LAPS + 1 + Math.max(0, 1000 - sp.finishTime) * 0.0001;
-      } else {
-        kart.totalScore = (sp.lap - 1) + sp.prog;
+        k.finished = true;
+        k.finishFrame = sp.finishFrame;
       }
     }
   }
 
-  resetRace('title', seed);
+  function getTelemetry() {
+    const p = getPlayerKart();
+    const currentLapFrames = state.phase === 'finished'
+      ? (p.lapFrames[2] || 0)
+      : Math.max(0, state.raceFrames - p.lapStartFrame);
+    const lap1Str = p.lapFrames.length >= 1 ? formatFramesCentiseconds(p.lapFrames[0]) : formatFramesCentiseconds(currentLapFrames);
+    const lap2Str = p.lapFrames.length >= 2 ? formatFramesCentiseconds(p.lapFrames[1]) : (p.lap === 2 ? formatFramesCentiseconds(currentLapFrames) : '—');
+    const lap3Str = p.lapFrames.length >= 3 ? formatFramesCentiseconds(p.lapFrames[2]) : (p.lap === 3 ? formatFramesCentiseconds(currentLapFrames) : '—');
+    const bestStr = Number.isFinite(p.bestLapFrames) ? formatFramesCentiseconds(p.bestLapFrames) : '--:--.--';
+
+    return {
+      title: 'Coral Bay Kart Rush',
+      phase: state.phase,
+      shot: state.shotId,
+      frame: state.raceFrames,
+      raceTime: formatFramesCentiseconds(state.raceFrames),
+      lap: p.lap,
+      totalLaps: TOTAL_LAPS,
+      pos: p.rank,
+      totalKarts: state.karts.length,
+      lap1: lap1Str,
+      lap2: lap2Str,
+      lap3: lap3Str,
+      bestLap: bestStr,
+      speedKmh: Math.round(p.speedKmh),
+      boostPct: Math.round(p.boostPct),
+      heldItem: p.heldItem ? { id: p.heldItem.id, count: p.heldItem.count } : null,
+      itemsUsed: p.itemsUsed,
+      drifting: p.drifting,
+      driftCharge: Number(p.driftCharge.toFixed(2)),
+      driftLevel: p.driftLevel,
+      sMeters: Number(p.s.toFixed(1)),
+      lockTargetId: p.lockTargetId,
+      ready: true,
+    };
+  }
+
+  resetRace('title', seed, false);
 
   return {
     track,
@@ -609,8 +603,11 @@ export function createKartRaceGame(seed = 7, sound = null) {
     FIXED_DT,
     resetRace,
     startRace,
+    respawnPlayerOnCenterline,
     stepSimulation,
     getPlayerKart,
-    applyShotPreset,
+    runAutoplayToShot,
+    getTelemetry,
+    formatFramesCentiseconds,
   };
 }

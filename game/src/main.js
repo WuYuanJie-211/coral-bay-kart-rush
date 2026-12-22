@@ -1,5 +1,5 @@
-// Main entrypoint for Solaris GP: mounts full-bleed canvas, wires input/audio/renderer,
-// runs fixed-timestep race loop, and supports deterministic ?shot= browser capture.
+// Main entrypoint for Coral Bay Kart Rush: mounts full-bleed canvas, wires input/audio/renderer,
+// runs fixed 60 Hz race loop, and supports deterministic ?seed=7&autoplay&shot=N replay capture.
 
 import { createSoundEngine } from './audio.js';
 import { createKartRaceGame } from './game.js';
@@ -30,16 +30,20 @@ function syncCanvasResolution() {
 syncCanvasResolution();
 window.addEventListener('resize', syncCanvasResolution);
 
+function announce(msg) {
+  if (srStatus) srStatus.textContent = msg;
+}
+
 function hitTestButtons(px, py) {
   for (const btn of game.state.activeButtons) {
     if (px >= btn.x && px <= btn.x + btn.w && py >= btn.y && py <= btn.y + btn.h) {
       if (btn.id === 'start') {
         game.startRace();
-        announce('Race starting! Get ready.');
+        announce('Coral Bay Kart Rush starting! Get ready.');
         return true;
       }
       if (btn.id === 'restart') {
-        game.resetRace('countdown', game.state.seed + 1);
+        game.resetRace('countdown', game.state.seed + 1, false);
         announce('New race starting.');
         return true;
       }
@@ -47,17 +51,9 @@ function hitTestButtons(px, py) {
         sound.toggleMute();
         return true;
       }
-      if (btn.id === 'pause') {
-        game.state.paused = !game.state.paused;
-        return true;
-      }
     }
   }
   return false;
-}
-
-function announce(msg) {
-  if (srStatus) srStatus.textContent = msg;
 }
 
 const input = createInputController(canvas, {
@@ -68,9 +64,12 @@ const input = createInputController(canvas, {
       game.startRace();
     }
   },
-  onRestart: () => {
-    game.resetRace('countdown', game.state.seed + 1);
-    announce('Restarted race.');
+  onRespawn: () => {
+    if (game.state.phase === 'finished') {
+      game.resetRace('countdown', game.state.seed + 1, false);
+    } else {
+      game.respawnPlayerOnCenterline();
+    }
   },
   onTogglePause: () => {
     if (game.state.phase === 'racing') {
@@ -83,26 +82,12 @@ const input = createInputController(canvas, {
 });
 
 if (shotParam) {
-  game.applyShotPreset(shotParam);
+  game.runAutoplayToShot(shotParam);
 }
 
 // Read-only telemetry hook for automated testing and screenshot verification
 window.__KART_SHOT__ = {
-  getState: () => {
-    const p = game.getPlayerKart();
-    return {
-      phase: game.state.phase,
-      shot: game.state.shotLabel,
-      lap: p.lap,
-      rank: p.rank,
-      speed: Math.round(p.speed),
-      heldItem: p.heldItem,
-      drifting: p.drifting,
-      driftTier: p.driftTier,
-      raceTime: Number(game.state.raceTime.toFixed(2)),
-      ready: true,
-    };
-  },
+  getState: () => game.getTelemetry(),
 };
 
 let accumulator = 0;
@@ -114,10 +99,8 @@ function frameLoop(nowMs) {
 
   if (!game.state.frozenForShot) {
     accumulator += delta;
-    const player = game.getPlayerKart();
-    const playerScreen = renderer.worldToScreen(player.x, player.y, game.state.camera);
     while (accumulator >= game.FIXED_DT) {
-      const controls = input.samplePlayerControls(playerScreen, player.heading);
+      const controls = input.samplePlayerControls();
       game.stepSimulation(game.FIXED_DT, controls);
       accumulator -= game.FIXED_DT;
     }
@@ -127,6 +110,5 @@ function frameLoop(nowMs) {
   requestAnimationFrame(frameLoop);
 }
 
-// Render initial frame synchronously so headless capture sees immediate crisp output
 renderer.renderFrame(game, sound.isMuted());
 requestAnimationFrame(frameLoop);

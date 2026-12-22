@@ -1,13 +1,13 @@
-// Unified keyboard + mouse input controller for Solaris GP.
-// Keyboard: WASD / Arrows to drive, Space / Z to drift, E / Shift / X for item, P pause, R restart, M mute.
-// Mouse: Click UI buttons, or hold left mouse button on the track to steer & accelerate (right-click for item).
+// Unified keyboard + mouse input controller for Coral Bay Kart Rush.
+// Keyboard: W/Up throttle, S/Down brake, A/D or Left/Right steer, Space/Shift drift,
+// E/Ctrl/X item, Enter start/restart, P pause, R respawn centerline, M mute.
+// Mouse: Click UI buttons, hold left button to steer & accelerate, right-click for item.
 
 export function createInputController(canvas, callbacks) {
   const keys = new Set();
   let itemPressedLatch = false;
   let pointerDriving = false;
-  let pointerX = 0;
-  let pointerY = 0;
+  let pointerNormX = 0;
 
   function onKeyDown(ev) {
     const code = ev.code;
@@ -23,13 +23,13 @@ export function createInputController(canvas, callbacks) {
     if (callbacks.onUserGesture) callbacks.onUserGesture();
 
     if (!keys.has(code)) {
-      if (code === 'KeyE' || code === 'ShiftLeft' || code === 'ShiftRight' || code === 'KeyX') {
+      if (code === 'KeyE' || code === 'ControlLeft' || code === 'ControlRight' || code === 'KeyX') {
         itemPressedLatch = true;
       }
-      if (code === 'KeyR' && callbacks.onRestart) callbacks.onRestart();
+      if (code === 'KeyR' && callbacks.onRespawn) callbacks.onRespawn();
       if (code === 'KeyP' && callbacks.onTogglePause) callbacks.onTogglePause();
       if (code === 'KeyM' && callbacks.onToggleMute) callbacks.onToggleMute();
-      if ((code === 'Enter' || code === 'Space') && callbacks.onConfirm) callbacks.onConfirm();
+      if (code === 'Enter' && callbacks.onConfirm) callbacks.onConfirm();
     }
     keys.add(code);
   }
@@ -40,17 +40,19 @@ export function createInputController(canvas, callbacks) {
 
   function toCanvasCoords(ev) {
     const rect = canvas.getBoundingClientRect();
+    const rx = (ev.clientX - rect.left) / Math.max(1, rect.width);
+    const ry = (ev.clientY - rect.top) / Math.max(1, rect.height);
     return {
-      x: ((ev.clientX - rect.left) / Math.max(1, rect.width)) * canvas.width,
-      y: ((ev.clientY - rect.top) / Math.max(1, rect.height)) * canvas.height,
+      x: rx * canvas.width,
+      y: ry * canvas.height,
+      normX: (rx - 0.5) * 2,
     };
   }
 
   function onPointerDown(ev) {
     if (callbacks.onUserGesture) callbacks.onUserGesture();
     const pos = toCanvasCoords(ev);
-    pointerX = pos.x;
-    pointerY = pos.y;
+    pointerNormX = pos.normX;
 
     if (ev.button === 2) {
       itemPressedLatch = true;
@@ -65,8 +67,7 @@ export function createInputController(canvas, callbacks) {
 
   function onPointerMove(ev) {
     const pos = toCanvasCoords(ev);
-    pointerX = pos.x;
-    pointerY = pos.y;
+    pointerNormX = pos.normX;
   }
 
   function onPointerUp() {
@@ -90,29 +91,20 @@ export function createInputController(canvas, callbacks) {
   window.addEventListener('pointerup', onPointerUp);
   canvas.addEventListener('contextmenu', onContextMenu);
 
-  function samplePlayerControls(kartScreenPos, kartHeading) {
+  function samplePlayerControls() {
     const up = keys.has('ArrowUp') || keys.has('KeyW');
     const down = keys.has('ArrowDown') || keys.has('KeyS');
     const left = keys.has('ArrowLeft') || keys.has('KeyA');
     const right = keys.has('ArrowRight') || keys.has('KeyD');
-    const drift = keys.has('Space') || keys.has('KeyZ');
+    const drift = keys.has('Space') || keys.has('ShiftLeft') || keys.has('ShiftRight') || keys.has('KeyZ');
 
     let throttle = up ? 1 : 0;
     let brake = down ? 1 : 0;
     let steer = (right ? 1 : 0) - (left ? 1 : 0);
 
-    // Mouse steering when holding pointer on canvas (no conflicting keyboard steer)
-    if (pointerDriving && steer === 0 && throttle === 0 && kartScreenPos) {
-      const dx = pointerX - kartScreenPos.x;
-      const dy = pointerY - kartScreenPos.y;
-      if (Math.hypot(dx, dy) > 24) {
-        const desired = Math.atan2(dy, dx);
-        let diff = desired - kartHeading;
-        while (diff > Math.PI) diff -= Math.PI * 2;
-        while (diff < -Math.PI) diff += Math.PI * 2;
-        steer = Math.max(-1, Math.min(1, diff * 1.85));
-        throttle = 1;
-      }
+    if (pointerDriving && steer === 0 && throttle === 0) {
+      throttle = 1;
+      steer = Math.max(-1, Math.min(1, pointerNormX * 1.45));
     }
 
     const useItem = itemPressedLatch;

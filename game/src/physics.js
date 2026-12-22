@@ -1,16 +1,22 @@
-// Arcade kart physics: steering, hop-into-drift with 3 spark tiers, mini-turbo boosts,
-// surface grip/off-road drag, single-spin hit handling with invulnerability, and lap counting.
+// Fixed 60 Hz deterministic kart physics for Coral Bay Kart Rush:
+// Base top speed 40 m/s (144 km/h), slipstream 155.5 km/h (+8%), nitro cap 180 km/h,
+// hop-and-hold 2-level drift charge mini-turbo, wall clamp 9 m, kart circle collisions,
+// single-spin hit handling, and exact frame-integer lap splits.
 
-import { DRIFT_TIERS, PHYSICS_CONFIG, RACE_CONFIG, TOTAL_LAPS } from './config.js';
-import { evaluateSurfaceAt, pointAtProgress } from './track.js';
+import {
+  PHYSICS_CONFIG,
+  RACE_CONFIG,
+  TOTAL_LAPS,
+  TRACK_CONFIG,
+} from './config.js';
+import { sampleTrackAtS, signedLoopDelta, wrapS } from './track.js';
 
 export function createKartState(racerDef, gridSlot, track) {
-  // Staggered 2-by-3 starting grid just behind the Start/Finish gantry
+  // 2x4 starting grid behind Start/Finish gantry (player KAI in slot 4 => P5!)
   const row = Math.floor(gridSlot / 2);
   const col = gridSlot % 2 === 0 ? -1 : 1;
-  const backProgress = 1 - (0.018 + row * 0.016);
-  const ref = pointAtProgress(track, backProgress);
-  const lateral = col * 42;
+  const startS = wrapS(track, track.totalLen - (10 + row * RACE_CONFIG.gridRowPitchM));
+  const startX = col * RACE_CONFIG.gridLateralM;
 
   return {
     id: racerDef.id,
@@ -18,319 +24,312 @@ export function createKartState(racerDef, gridSlot, track) {
     number: racerDef.number,
     isPlayer: racerDef.isPlayer,
     body: racerDef.body,
-    accent: racerDef.accent,
-    trim: racerDef.trim,
+    shade: racerDef.shade,
+    stripe: racerDef.stripe,
     helmet: racerDef.helmet,
-    visor: racerDef.visor,
     aiSkill: racerDef.aiSkill,
-    lineOffset: racerDef.lineOffset,
+    lanePref: racerDef.lanePref,
 
-    x: ref.x + ref.nx * lateral,
-    y: ref.y + ref.ny * lateral,
+    // Track-space kinematics (exact meters & m/s)
+    s: startS,
+    x: startX,
     vx: 0,
-    vy: 0,
-    heading: ref.angle,
-    speed: 0,
+    speed: 0, // m/s
+    speedKmh: 0,
+    topSpeedReachedKmh: 0,
     steerVisual: 0,
 
-    // Drift & boost state
+    // Drift, hop, slipstream & boost state
     drifting: false,
     driftDir: 0,
-    driftTime: 0,
-    driftTier: 0,
-    driftSlipAngle: 0,
+    driftCharge: 0,
+    driftLevel: 0,
+    driftAngleDeg: 0,
     hopTimer: 0,
     hopHeight: 0,
+    drafting: false,
+    draftFactor: 0,
     boostTimer: 0,
-    boostPower: 0,
-    boostLabel: '',
+    boostMaxDuration: 1.0,
+    boostBonusMs: 0,
+    boostPct: 0,
     padCooldown: 0,
 
-    // Item & hit state
-    heldItem: null,
-    shieldTimer: 0,
+    // Items & spin state
+    heldItem: null, // null or { id: 'NITRO'|'DOUBLE'|'MISSILE'|'OIL', count: number }
+    itemsUsed: 0,
     spinTimer: 0,
     spinTotal: 0,
     spinAngle: 0,
     invulnTimer: 0,
 
-    // Race progress & timing
-    sampleIndex: ref.index,
-    trackProgress: 0,
-    lastProgress: backProgress,
-    maxCheckpoint: 0,
+    // Exact frame-based lap timing
     lap: 1,
+    passedMidpoint: false,
+    lapStartFrame: 0,
+    lapFrames: [], // completed lap frame durations
+    bestLapFrames: Infinity,
     finished: false,
-    finishTime: 0,
-    lapStartTime: 0,
-    bestLapTime: Infinity,
+    finishFrame: 0,
+    totalDistanceM: -(10 + row * RACE_CONFIG.gridRowPitchM),
     rank: gridSlot + 1,
-    totalScore: -0.02 - row * 0.015,
-    surface: 'road',
 
-    // AI intent memory
+    // Stuck & AI memory
+    stuckTimer: 0,
+    respawnTimer: 0,
+    aiItemCooldown: 1.2,
     aiWantShortcut: false,
-    aiItemDelay: 0.8,
+    lockTargetId: null,
   };
 }
 
-export function triggerBoost(kart, speedBonus, duration, label = 'BOOST!') {
-  kart.boostPower = Math.max(kart.boostPower, speedBonus);
+export function triggerBoost(kart, bonusMs, duration, overrideMaxDuration = null) {
+  kart.boostBonusMs = Math.max(kart.boostBonusMs, bonusMs);
   kart.boostTimer = Math.max(kart.boostTimer, duration);
-  if (label) kart.boostLabel = label;
+  kart.boostMaxDuration = overrideMaxDuration ?? Math.max(kart.boostMaxDuration, kart.boostTimer);
+  kart.boostPct = Math.min(100, Math.round((kart.boostTimer / Math.max(0.1, kart.boostMaxDuration)) * 100));
 }
 
-export function triggerSpinOut(kart, events) {
-  if (kart.shieldTimer > 0 || kart.invulnTimer > 0 || kart.spinTimer > 0) {
-    return false;
-  }
-  kart.spinTimer = PHYSICS_CONFIG.spinDuration;
-  kart.spinTotal = PHYSICS_CONFIG.spinDuration;
+export function triggerSpinOut(kart, duration, events) {
+  if (kart.invulnTimer > 0 || kart.spinTimer > 0) return false;
+  kart.spinTimer = duration;
+  kart.spinTotal = duration;
   kart.spinAngle = 0;
-  kart.invulnTimer = PHYSICS_CONFIG.spinDuration + PHYSICS_CONFIG.spinInvulnDuration;
+  kart.invulnTimer = duration + PHYSICS_CONFIG.spinInvulnDuration;
   kart.drifting = false;
   kart.driftDir = 0;
-  kart.driftTime = 0;
-  kart.driftTier = 0;
-  kart.driftSlipAngle = 0;
+  kart.driftCharge = 0;
+  kart.driftLevel = 0;
+  kart.driftAngleDeg = 0;
   kart.boostTimer = 0;
-  kart.speed *= 0.36;
-  kart.vx *= 0.36;
-  kart.vy *= 0.36;
+  kart.boostBonusMs = 0;
+  kart.boostPct = 0;
+  kart.speed = Math.min(kart.speed, PHYSICS_CONFIG.postHitDropMs);
+  kart.speedKmh = Math.max(0, kart.speed * 3.6);
   if (events) {
-    events.push({ type: 'spin', kartId: kart.id, x: kart.x, y: kart.y, isPlayer: kart.isPlayer });
+    events.push({ type: 'spin', kartId: kart.id, s: kart.s, x: kart.x, isPlayer: kart.isPlayer });
   }
   return true;
 }
 
-export function updateDriftCharge(kart, controls, dt, events) {
-  const wantsDrift = controls.drift && controls.throttle > 0.1 && kart.speed >= PHYSICS_CONFIG.driftMinSpeed;
-
-  if (!kart.drifting) {
-    if (wantsDrift && Math.abs(controls.steer) > 0.12 && kart.spinTimer <= 0) {
-      kart.drifting = true;
-      kart.driftDir = controls.steer > 0 ? 1 : -1;
-      kart.driftTime = 0;
-      kart.driftTier = 0;
-      kart.hopTimer = 0.18;
-      if (events) {
-        events.push({ type: 'hop', kartId: kart.id, x: kart.x, y: kart.y, isPlayer: kart.isPlayer });
+export function updateSlipstream(karts, track, dt) {
+  for (const kart of karts) {
+    let inWake = false;
+    if (kart.spinTimer <= 0 && kart.speed >= 22) {
+      for (const other of karts) {
+        if (other.id === kart.id) continue;
+        const aheadM = signedLoopDelta(track, kart.s, other.s);
+        if (aheadM > 1.8 && aheadM <= PHYSICS_CONFIG.slipstreamMaxDistM) {
+          if (Math.abs(other.x - kart.x) <= PHYSICS_CONFIG.slipstreamMaxLatM) {
+            inWake = true;
+            break;
+          }
+        }
       }
     }
-    kart.driftSlipAngle *= Math.max(0, 1 - dt * 11);
+    kart.drafting = inWake;
+    if (inWake) {
+      kart.draftFactor = Math.min(1, kart.draftFactor + dt * 1.8);
+    } else {
+      kart.draftFactor = Math.max(0, kart.draftFactor - dt * 2.2);
+    }
+  }
+}
+
+export function updateDriftState(kart, controls, dt, events) {
+  const wantsDrift = controls.drift && controls.throttle > 0.1 && kart.speed >= 18 && kart.spinTimer <= 0;
+
+  if (!kart.drifting) {
+    if (wantsDrift && Math.abs(controls.steer) > 0.1) {
+      kart.drifting = true;
+      kart.driftDir = controls.steer > 0 ? 1 : -1;
+      kart.driftCharge = 0;
+      kart.driftLevel = 0;
+      kart.hopTimer = PHYSICS_CONFIG.driftHopDuration;
+      if (events) {
+        events.push({ type: 'hop', kartId: kart.id, isPlayer: kart.isPlayer });
+      }
+    }
+    kart.driftAngleDeg += (0 - kart.driftAngleDeg) * Math.min(1, dt * 12);
     return;
   }
 
-  // Release drift -> award mini/super/ultra turbo if charged
-  if (!wantsDrift || kart.speed < PHYSICS_CONFIG.driftMinSpeed * 0.75 || kart.spinTimer > 0) {
-    if (kart.driftTier > 0) {
-      const tier = DRIFT_TIERS[kart.driftTier - 1];
-      triggerBoost(kart, tier.boostSpeed, tier.boostDuration, tier.label);
-      if (events) {
-        events.push({
-          type: 'boost',
-          kartId: kart.id,
-          x: kart.x,
-          y: kart.y,
-          tier: tier.id,
-          color: tier.sparkColor,
-          label: tier.label,
-          isPlayer: kart.isPlayer,
-        });
-      }
+  if (!wantsDrift || kart.speed < 14) {
+    // Release drift -> award mini-turbo if charged!
+    if (kart.driftLevel === 2) {
+      triggerBoost(kart, PHYSICS_CONFIG.driftL2BonusMs, PHYSICS_CONFIG.driftL2Duration, PHYSICS_CONFIG.driftL2Duration);
+      if (events) events.push({ type: 'boost', kartId: kart.id, level: 2, label: 'SUPER DRIFT!', isPlayer: kart.isPlayer });
+    } else if (kart.driftLevel === 1) {
+      triggerBoost(kart, PHYSICS_CONFIG.driftL1BonusMs, PHYSICS_CONFIG.driftL1Duration, PHYSICS_CONFIG.driftL1Duration);
+      if (events) events.push({ type: 'boost', kartId: kart.id, level: 1, label: 'MINI TURBO!', isPlayer: kart.isPlayer });
     }
     kart.drifting = false;
     kart.driftDir = 0;
-    kart.driftTime = 0;
-    kart.driftTier = 0;
+    kart.driftCharge = 0;
+    kart.driftLevel = 0;
     return;
   }
 
-  // Charge faster when turning into the apex
-  const intoTurn = controls.steer * kart.driftDir > 0.15 ? 1.24 : 0.85;
-  kart.driftTime += dt * intoTurn;
-  let newTier = 0;
-  for (const tier of DRIFT_TIERS) {
-    if (kart.driftTime >= tier.minTime) newTier = tier.id;
-  }
-  kart.driftTier = newTier;
-  const targetSlip = kart.driftDir * (0.28 + Math.min(0.14, kart.driftTime * 0.08));
-  kart.driftSlipAngle += (targetSlip - kart.driftSlipAngle) * Math.min(1, dt * 10);
+  const intoTurn = controls.steer * kart.driftDir > 0.1 ? 1.15 : 0.92;
+  kart.driftCharge += dt * intoTurn;
+  if (kart.driftCharge >= PHYSICS_CONFIG.driftL2Time) kart.driftLevel = 2;
+  else if (kart.driftCharge >= PHYSICS_CONFIG.driftL1Time) kart.driftLevel = 1;
+  else kart.driftLevel = 0;
+
+  const targetAngle = kart.driftDir * Math.min(PHYSICS_CONFIG.driftMaxAngleDeg, 18 + kart.driftCharge * 8.5);
+  kart.driftAngleDeg += (targetAngle - kart.driftAngleDeg) * Math.min(1, dt * 9);
 }
 
-export function stepKartPhysics(kart, controls, track, dt, raceTime, events) {
-  // Timers
+export function stepKartPhysics(kart, controls, track, dt, raceFrames, events, aiPaceMult = 1.0) {
   if (kart.invulnTimer > 0) kart.invulnTimer = Math.max(0, kart.invulnTimer - dt);
-  if (kart.shieldTimer > 0) kart.shieldTimer = Math.max(0, kart.shieldTimer - dt);
   if (kart.padCooldown > 0) kart.padCooldown = Math.max(0, kart.padCooldown - dt);
-  if (kart.boostTimer > 0) {
-    kart.boostTimer = Math.max(0, kart.boostTimer - dt);
-    if (kart.boostTimer === 0) kart.boostPower = 0;
+  if (kart.respawnTimer > 0) {
+    kart.respawnTimer = Math.max(0, kart.respawnTimer - dt);
+    kart.speed = 0;
+    kart.speedKmh = 0;
+    kart.x *= 0.85;
+    return;
   }
 
   if (kart.hopTimer > 0) {
     kart.hopTimer = Math.max(0, kart.hopTimer - dt);
-    const p = 1 - kart.hopTimer / 0.18;
-    kart.hopHeight = Math.sin(p * Math.PI) * 11;
+    const p = 1 - kart.hopTimer / PHYSICS_CONFIG.driftHopDuration;
+    kart.hopHeight = Math.sin(p * Math.PI) * 0.48;
   } else {
     kart.hopHeight = 0;
   }
 
-  // Single 360-degree spin-out animation when hit
+  // Exact single 360-degree spin-out animation when hit
   if (kart.spinTimer > 0) {
     kart.spinTimer = Math.max(0, kart.spinTimer - dt);
-    const t = 1 - kart.spinTimer / (kart.spinTotal || PHYSICS_CONFIG.spinDuration);
-    kart.spinAngle = t * Math.PI * 2;
+    const frac = 1 - kart.spinTimer / Math.max(0.01, kart.spinTotal);
+    kart.spinAngle = frac * Math.PI * 2;
     if (kart.spinTimer === 0) kart.spinAngle = 0;
   }
 
-  const surfaceInfo = evaluateSurfaceAt(track, kart.x, kart.y, kart.sampleIndex);
-  kart.surface = surfaceInfo.surface;
-  kart.sampleIndex = surfaceInfo.projection.index;
-
-  const isShielded = kart.shieldTimer > 0;
-  const isBoosting = kart.boostTimer > 0 || isShielded;
-  const isSpinning = kart.spinTimer > 0;
-
-  // Drift update
-  updateDriftCharge(kart, isSpinning ? { throttle: 0, steer: 0, drift: false } : controls, dt, events);
-
-  // Max speed & acceleration based on surface and active boosts
-  let topSpeed = PHYSICS_CONFIG.maxSpeed;
-  if (!kart.isPlayer) {
-    topSpeed *= kart.aiSkill;
-  }
-  if (!isBoosting) {
-    if (kart.surface === 'grass') topSpeed *= PHYSICS_CONFIG.offroadSpeedCap;
-    else if (kart.surface === 'sand') topSpeed *= PHYSICS_CONFIG.sandSpeedCap;
-  }
-  if (kart.boostTimer > 0) topSpeed += kart.boostPower;
-  if (isShielded) topSpeed += 155;
-
-  // Steering angular rate
-  kart.steerVisual += (controls.steer - kart.steerVisual) * Math.min(1, dt * 12);
-  const speedRatio = Math.min(1, Math.abs(kart.speed) / 220);
-  if (!isSpinning && speedRatio > 0.04) {
-    let turnRate = PHYSICS_CONFIG.steerRate * speedRatio * (kart.speed >= 0 ? 1 : -1);
-    if (kart.drifting) {
-      // Drift arc: always curves in driftDir, adjustable by steering deeper or counter-steering
-      const steerMod =
-        controls.steer * kart.driftDir >= 0
-          ? 0.68 + Math.abs(controls.steer) * 0.72
-          : PHYSICS_CONFIG.driftCounterFactor;
-      kart.heading += kart.driftDir * turnRate * PHYSICS_CONFIG.driftSteerBonus * steerMod * dt;
+  if (kart.boostTimer > 0) {
+    kart.boostTimer = Math.max(0, kart.boostTimer - dt);
+    if (kart.boostTimer === 0) {
+      kart.boostBonusMs = 0;
+      kart.boostPct = 0;
     } else {
-      kart.heading += controls.steer * turnRate * dt;
-    }
-  }
-
-  // Forward velocity integration
-  const fwdX = Math.cos(kart.heading);
-  const fwdY = Math.sin(kart.heading);
-  const rightX = -fwdY;
-  const rightY = fwdX;
-
-  let fwdSpeed = kart.vx * fwdX + kart.vy * fwdY;
-  let latSpeed = kart.vx * rightX + kart.vy * rightY;
-
-  if (!isSpinning) {
-    if (controls.throttle > 0) {
-      const boostAccel = isBoosting ? 1.85 : 1.0;
-      fwdSpeed += controls.throttle * PHYSICS_CONFIG.accel * boostAccel * dt;
-    } else if (controls.brake > 0) {
-      if (fwdSpeed > 25) {
-        fwdSpeed = Math.max(0, fwdSpeed - controls.brake * PHYSICS_CONFIG.brakeDecel * dt);
-      } else {
-        fwdSpeed = Math.max(PHYSICS_CONFIG.reverseMax, fwdSpeed - controls.brake * 280 * dt);
-      }
-    } else {
-      const drag = PHYSICS_CONFIG.coastDrag * dt;
-      if (Math.abs(fwdSpeed) <= drag) fwdSpeed = 0;
-      else fwdSpeed -= Math.sign(fwdSpeed) * drag;
+      kart.boostPct = Math.min(100, Math.max(1, Math.round((kart.boostTimer / Math.max(0.1, kart.boostMaxDuration)) * 100)));
     }
   } else {
-    fwdSpeed *= Math.max(0, 1 - dt * 2.4);
+    kart.boostPct = 0;
   }
 
-  // Off-road drag slows excess speed smoothly when not boosting
-  if (fwdSpeed > topSpeed) {
-    const excessDrag = (kart.surface === 'grass' || kart.surface === 'sand') && !isBoosting
-      ? PHYSICS_CONFIG.offroadDrag
-      : 320;
-    fwdSpeed = Math.max(topSpeed, fwdSpeed - excessDrag * dt);
+  const seg = sampleTrackAtS(track, kart.s);
+  const onShortcut = seg.hasShortcut && kart.x >= 3.2 && kart.x <= 8.4;
+  const offRoad = !onShortcut && Math.abs(kart.x) > track.offroadLimit;
+  const isBoosting = kart.boostTimer > 0;
+  const isSpinning = kart.spinTimer > 0;
+
+  updateDriftState(kart, isSpinning ? { throttle: 0, steer: 0, drift: false } : controls, dt, events);
+
+  // Speed cap calculation: 40 m/s base, 43.2 m/s slipstream, 50 m/s nitro cap
+  let maxSpeed = PHYSICS_CONFIG.baseTopSpeedMs;
+  if (!kart.isPlayer) {
+    // AI rubber-banding (+6% behind / -4% ahead) strictly AI-only
+    maxSpeed *= kart.aiSkill * aiPaceMult;
+  }
+  if (kart.draftFactor > 0.05) {
+    maxSpeed = Math.min(PHYSICS_CONFIG.slipstreamCapMs, maxSpeed * (1 + PHYSICS_CONFIG.slipstreamBonusFrac * kart.draftFactor));
+  }
+  if (isBoosting) {
+    const decayFrac = 0.45 + 0.55 * (kart.boostTimer / Math.max(0.1, kart.boostMaxDuration));
+    maxSpeed = Math.min(PHYSICS_CONFIG.nitroCapMs, Math.max(maxSpeed, PHYSICS_CONFIG.baseTopSpeedMs + kart.boostBonusMs * decayFrac));
+  } else if (offRoad) {
+    maxSpeed = Math.min(maxSpeed, PHYSICS_CONFIG.offroadCapMs);
   }
 
-  // Lateral grip: tighter on road, looser during drift
-  const grip = kart.drifting ? PHYSICS_CONFIG.driftLateralGrip : PHYSICS_CONFIG.normalLateralGrip;
-  latSpeed *= Math.max(0, 1 - grip * dt);
+  // Forward acceleration & braking
+  if (!isSpinning) {
+    if (controls.throttle > 0) {
+      const accelBoost = isBoosting ? 1.85 : kart.drafting ? 1.25 : 1.0;
+      kart.speed += controls.throttle * PHYSICS_CONFIG.accelMs2 * accelBoost * dt;
+    } else if (controls.brake > 0) {
+      if (kart.speed > 1.5) {
+        kart.speed = Math.max(0, kart.speed - controls.brake * PHYSICS_CONFIG.brakeMs2 * dt);
+      } else {
+        kart.speed = Math.max(PHYSICS_CONFIG.reverseCapMs, kart.speed - controls.brake * 18 * dt);
+      }
+    } else {
+      const drag = PHYSICS_CONFIG.coastDecelMs2 * dt;
+      if (Math.abs(kart.speed) <= drag) kart.speed = 0;
+      else kart.speed -= Math.sign(kart.speed) * drag;
+    }
+  } else {
+    kart.speed = Math.max(4, kart.speed - 22 * dt);
+  }
 
-  kart.vx = fwdX * fwdSpeed + rightX * latSpeed;
-  kart.vy = fwdY * fwdSpeed + rightY * latSpeed;
-  kart.speed = fwdSpeed;
+  // Smooth cap clamping (off-road slows quicker)
+  if (kart.speed > maxSpeed) {
+    const decel = offRoad && !isBoosting ? 28 : 18;
+    kart.speed = Math.max(maxSpeed, kart.speed - decel * dt);
+  }
 
+  // Lateral steering + centrifugal corner pull
+  kart.steerVisual += (controls.steer - kart.steerVisual) * Math.min(1, dt * 12);
+  const speedScale = 0.35 + 0.65 * Math.min(1, Math.abs(kart.speed) / 30);
+  if (!isSpinning) {
+    let targetVx = controls.steer * PHYSICS_CONFIG.lateralSpeedMax * speedScale;
+    if (kart.drifting) {
+      const driftBias = kart.driftDir * 4.2 + controls.steer * 10.5;
+      targetVx = driftBias * speedScale;
+    }
+    const centrifugal = -seg.curvature * kart.speed * kart.speed * 0.24;
+    const gripFactor = kart.drifting ? 0.14 : 1 - PHYSICS_CONFIG.lateralGrip;
+    kart.vx += (targetVx + centrifugal - kart.vx) * Math.min(1, dt * (8 + gripFactor * 16));
+  } else {
+    kart.vx *= Math.max(0, 1 - dt * 5);
+  }
+
+  // Integrate lateral and longitudinal movement (capped <= 1.15 m/frame to prevent teleports)
   kart.x += kart.vx * dt;
-  kart.y += kart.vy * dt;
+  const ds = Math.max(-0.5, Math.min(1.15, kart.speed * dt));
+  const prevS = kart.s;
+  kart.s = wrapS(track, prevS + ds);
+  kart.totalDistanceM += ds;
 
-  // Keep karts on the sunlit island (soft guardrail boundary well outside road curbs)
-  const proj = surfaceInfo.projection;
-  const maxOffRoad = track.halfWidth + 145;
-  if (proj.distance > maxOffRoad && surfaceInfo.shortcut.distance > track.shortcutHalfWidth + 75) {
-    const pullX = (proj.sample.x - kart.x) / (proj.distance || 1);
-    const pullY = (proj.sample.y - kart.y) / (proj.distance || 1);
-    kart.x = proj.sample.x - pullX * maxOffRoad;
-    kart.y = proj.sample.y - pullY * maxOffRoad;
-    kart.vx = kart.vx * PHYSICS_CONFIG.wallBounceSpeedKeep + pullX * 95;
-    kart.vy = kart.vy * PHYSICS_CONFIG.wallBounceSpeedKeep + pullY * 95;
+  // Wall clamp at +-9.0 m with 30% speed scrub
+  if (Math.abs(kart.x) > track.wallClamp) {
+    kart.x = Math.sign(kart.x) * track.wallClamp;
+    kart.vx *= -0.25;
+    kart.speed *= PHYSICS_CONFIG.wallSpeedKeep;
   }
 
-  // Boost pad triggers
+  // Boost pads (including golden Cove Cutoff shortcut pad)
   if (kart.padCooldown <= 0) {
     for (const pad of track.boostPads) {
-      if (Math.hypot(kart.x - pad.x, kart.y - pad.y) < 52) {
-        triggerBoost(kart, PHYSICS_CONFIG.boostPadSpeedBonus, PHYSICS_CONFIG.boostPadDuration, pad.isShortcut ? 'COVE BOOST!' : 'BOOST PAD!');
-        kart.padCooldown = 0.55;
+      const dsPad = Math.abs(signedLoopDelta(track, kart.s, pad.s));
+      if (dsPad <= pad.length * 0.5 && Math.abs(kart.x - pad.x) <= pad.width * 0.72) {
+        triggerBoost(kart, 10.0, 0.95, 0.95);
+        kart.padCooldown = 0.6;
         if (events) {
-          events.push({
-            type: 'boost',
-            kartId: kart.id,
-            x: kart.x,
-            y: kart.y,
-            tier: 2,
-            color: '#00f5d4',
-            label: pad.isShortcut ? 'COVE BOOST!' : 'BOOST PAD!',
-            isPlayer: kart.isPlayer,
-          });
+          events.push({ type: 'boost', kartId: kart.id, level: 2, label: pad.isShortcut ? 'COVE BOOST!' : 'BOOST PAD!', isPlayer: kart.isPlayer });
         }
         break;
       }
     }
   }
 
-  // Update checkpoints and lap counter
-  updateLapProgress(kart, surfaceInfo.projection.progress, raceTime, events);
-}
-
-export function updateLapProgress(kart, progress, raceTime, events) {
-  const cpCount = RACE_CONFIG.checkpointCount;
-  const cpIndex = Math.floor(progress * cpCount);
-
-  // Advance sequential checkpoints (allow skipping 1-2 via shortcut!)
-  if (cpIndex > kart.maxCheckpoint && cpIndex <= kart.maxCheckpoint + 3) {
-    kart.maxCheckpoint = cpIndex;
+  // Lap counting: must pass mid-circuit (420..720 m) before crossing s = 0 forward counts a lap!
+  if (kart.s >= 420 && kart.s <= 720) {
+    kart.passedMidpoint = true;
   }
-
-  // Crossing the Start/Finish line forward after clearing >= 60% of checkpoints
-  if (kart.lastProgress > 0.82 && progress < 0.18 && kart.maxCheckpoint >= Math.floor(cpCount * 0.6)) {
-    const lapTime = raceTime - kart.lapStartTime;
-    if (lapTime > 4 && lapTime < kart.bestLapTime) {
-      kart.bestLapTime = lapTime;
+  if (prevS > 950 && kart.s < 90 && kart.passedMidpoint) {
+    kart.passedMidpoint = false;
+    const lapDurFrames = Math.max(1, raceFrames - kart.lapStartFrame);
+    kart.lapFrames.push(lapDurFrames);
+    if (lapDurFrames < kart.bestLapFrames) {
+      kart.bestLapFrames = lapDurFrames;
     }
-    kart.lapStartTime = raceTime;
-    kart.maxCheckpoint = 0;
+    kart.lapStartFrame = raceFrames;
 
     if (kart.lap >= TOTAL_LAPS && !kart.finished) {
       kart.finished = true;
-      kart.finishTime = raceTime;
+      kart.finishFrame = raceFrames;
       if (events) {
         events.push({ type: 'finish', kartId: kart.id, rank: kart.rank, isPlayer: kart.isPlayer });
       }
@@ -342,54 +341,45 @@ export function updateLapProgress(kart, progress, raceTime, events) {
     }
   }
 
-  kart.lastProgress = progress;
-  kart.trackProgress = progress;
-  if (kart.finished) {
-    kart.totalScore = TOTAL_LAPS + 1 + Math.max(0, 1000 - kart.finishTime) * 0.0001;
-  } else {
-    // Handle initial pre-start wrap cleanly (karts start at progress ~0.95 behind start line)
-    const effectiveProgress = kart.lap === 1 && kart.maxCheckpoint === 0 && progress > 0.78
-      ? progress - 1
-      : progress;
-    kart.totalScore = (kart.lap - 1) + effectiveProgress;
+  kart.speedKmh = Math.max(0, kart.speed * 3.6);
+  if (kart.speedKmh > kart.topSpeedReachedKmh) {
+    kart.topSpeedReachedKmh = kart.speedKmh;
+  }
+
+  // AI stuck recovery after 2.5 s below 3 m/s
+  if (!kart.isPlayer) {
+    if (kart.speed < 3.0) {
+      kart.stuckTimer += dt;
+      if (kart.stuckTimer >= 2.5) {
+        kart.x *= 0.2;
+        kart.speed = 18;
+        kart.stuckTimer = 0;
+      }
+    } else {
+      kart.stuckTimer = 0;
+    }
   }
 }
 
-export function resolveKartCollisions(karts, events) {
-  const minDist = PHYSICS_CONFIG.kartRadius * 2;
+export function resolveKartCollisions(karts, track) {
+  const minDist = PHYSICS_CONFIG.kartCollisionRadius * 2;
   for (let i = 0; i < karts.length; i++) {
     for (let j = i + 1; j < karts.length; j++) {
       const a = karts[i];
       const b = karts[j];
+      const ds = signedLoopDelta(track, a.s, b.s);
       const dx = b.x - a.x;
-      const dy = b.y - a.y;
-      const dist = Math.hypot(dx, dy);
+      const dist = Math.hypot(ds, dx);
       if (dist > 0.001 && dist < minDist) {
         const nx = dx / dist;
-        const ny = dy / dist;
         const overlap = (minDist - dist) * 0.52;
-        a.x -= nx * overlap;
-        a.y -= ny * overlap;
-        b.x += nx * overlap;
-        b.y += ny * overlap;
+        a.x = Math.max(-track.wallClamp, Math.min(track.wallClamp, a.x - nx * overlap));
+        b.x = Math.max(-track.wallClamp, Math.min(track.wallClamp, b.x + nx * overlap));
 
-        // Sun Shield bumps rivals into a single spin-out!
-        if (a.shieldTimer > 0 && b.shieldTimer <= 0) {
-          triggerSpinOut(b, events);
-        } else if (b.shieldTimer > 0 && a.shieldTimer <= 0) {
-          triggerSpinOut(a, events);
-        }
-
-        const relVx = b.vx - a.vx;
-        const relVy = b.vy - a.vy;
-        const sepVel = relVx * nx + relVy * ny;
-        if (sepVel < 0) {
-          const impulse = -sepVel * 0.65 + 32;
-          a.vx -= nx * impulse;
-          a.vy -= ny * impulse;
-          b.vx += nx * impulse;
-          b.vy += ny * impulse;
-        }
+        // 20% longitudinal speed transfer on contact
+        const avg = (a.speed + b.speed) * 0.5;
+        a.speed = a.speed * 0.8 + avg * 0.2;
+        b.speed = b.speed * 0.8 + avg * 0.2;
       }
     }
   }

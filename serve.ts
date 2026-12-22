@@ -1,4 +1,4 @@
-// Local static HTTP server for Solaris GP (Node 22+ standard library only).
+// Local static HTTP server for Coral Bay Kart Rush (Node 22+ standard library only).
 // Usage: node serve.ts [--port 8080]
 
 import { createReadStream, statSync } from 'node:fs';
@@ -62,5 +62,5 @@ const server = createServer((req, res) => {
 });
 
 server.listen(listenPort, '127.0.0.1', () => {
-  console.log(`Solaris GP running at http://127.0.0.1:${listenPort}`);
+  console.log(`Coral Bay Kart Rush running at http://127.0.0.1:${listenPort}`);
 });

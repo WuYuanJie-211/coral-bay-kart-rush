@@ -1,4 +1,4 @@
-// Solaris GP hand-in entrypoint (Node 22+ standard library only).
+// Coral Bay Kart Rush hand-in entrypoint (Node 22+ standard library only).
 // Copies game/ and screenshots/ into MAKEFUN_OUTPUT_DIR (or /output in the grader)
 // and generates canonical dossier.json via vendor/makefun-game.ts.
 
