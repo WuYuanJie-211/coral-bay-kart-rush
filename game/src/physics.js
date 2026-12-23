@@ -8,8 +8,8 @@ import {
   RACE_CONFIG,
   TOTAL_LAPS,
   TRACK_CONFIG,
-} from './config.min.js';
-import { sampleTrackAtS, signedLoopDelta, wrapS } from './track.min.js';
+} from './config.js';
+import { sampleTrackAtS, signedLoopDelta, wrapS } from './track.js';
 
 export function createKartState(racerDef, gridSlot, track) {
   // 2x4 starting grid behind Start/Finish gantry (player KAI in slot 4 => P5!)

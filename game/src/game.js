@@ -9,24 +9,24 @@ import {
   RACER_ROSTER,
   STAGING_SPEC,
   TOTAL_LAPS,
-} from './config.min.js';
-import { computeAiControls } from './ai.min.js';
+} from './config.js';
+import { computeAiControls } from './ai.js';
 import {
   AUTOPLAY_FORCED_PICKUPS,
   autoplayAiLateralPref,
   autoplayAiTargetOffsetM,
   computeAutoplayPlayerControls,
-} from './autoplay.min.js';
-import { activateKartItem, checkItemBoxPickups, stepItemsAndHazards } from './items.min.js';
+} from './autoplay.js';
+import { activateKartItem, checkItemBoxPickups, stepItemsAndHazards } from './items.js';
 import {
   createKartState,
   resolveKartCollisions,
   stepKartPhysics,
   triggerBoost,
   updateSlipstream,
-} from './physics.min.js';
-import { createSeededRng } from './random.min.js';
-import { buildCoralBayTrack } from './track.min.js';
+} from './physics.js';
+import { createSeededRng } from './random.js';
+import { buildCoralBayTrack } from './track.js';
 
 const BEST_LAP_STORAGE_KEY = 'coral_bay_kart_rush_best_lap_frames_v1';
 

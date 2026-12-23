@@ -8,8 +8,8 @@ import {
   PALETTE,
   TOTAL_LAPS,
   TRACK_CONFIG,
-} from './config.min.js';
-import { sampleTrackAtS, signedLoopDelta, wrapS } from './track.min.js';
+} from './config.js';
+import { sampleTrackAtS, signedLoopDelta, wrapS } from './track.js';
 
 function lerp(a, b, t) {
   return a + (b - a) * t;

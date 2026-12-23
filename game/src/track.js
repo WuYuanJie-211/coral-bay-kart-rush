@@ -2,7 +2,7 @@
 // every 4 m (255 segments), with curvature, elevation, sectors, Cove Cutoff shortcut,
 // 4 rainbow item-box rows (s = 140, 310, 560, 820), boost pads, and coastal props.
 
-import { TRACK_CONFIG } from './config.min.js';
+import { TRACK_CONFIG } from './config.js';
 
 // 10-point coastal circuit control polygon shaped for Sector A sweeper, Sector B palm chicane,
 // Sector C cliffside hairpin + long pier finish straight.

@@ -2,8 +2,8 @@
 // Curvature-limited corner speed sqrt(18/k), scripted drifts on tight bends (R < 26 m),
 // rule-based item usage, and strict AI-only linear rubber-banding (+6% behind / -4% ahead).
 
-import { PHYSICS_CONFIG } from './config.min.js';
-import { sampleTrackAtS, signedLoopDelta } from './track.min.js';
+import { PHYSICS_CONFIG } from './config.js';
+import { sampleTrackAtS, signedLoopDelta } from './track.js';
 
 // Linear AI-only rubber-banding:
 // 0 -> +6% as AI falls 40..120 m behind player; 0 -> -4% as AI leads 60..160 m ahead.

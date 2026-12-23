@@ -1,10 +1,10 @@
 // Main entrypoint for Coral Bay Kart Rush: mounts full-bleed canvas, wires input/audio/renderer,
 // runs fixed 60 Hz race loop, and supports deterministic ?seed=7&autoplay&shot=N replay capture.
 
-import { createSoundEngine } from './audio.min.js';
-import { createKartRaceGame } from './game.min.js';
-import { createInputController } from './input.min.js';
-import { createGameRenderer } from './renderer.min.js';
+import { createSoundEngine } from './audio.js';
+import { createKartRaceGame } from './game.js';
+import { createInputController } from './input.js';
+import { createGameRenderer } from './renderer.js';
 
 const canvas = document.getElementById('race-canvas');
 const srStatus = document.getElementById('sr-status');

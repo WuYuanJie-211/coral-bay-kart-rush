@@ -2,9 +2,9 @@
 // 4 original items (NITRO, DOUBLE, MISSILE, OIL), exact position-weighted odds table,
 // 5-box rows at s = 140, 310, 560, 820, homing missile with 60 m lock reticle, oil slicks.
 
-import { ITEM_ODDS_BY_BAND, ITEM_TYPES, PHYSICS_CONFIG, TRACK_CONFIG } from './config.min.js';
-import { triggerBoost, triggerSpinOut } from './physics.min.js';
-import { signedLoopDelta, wrapS } from './track.min.js';
+import { ITEM_ODDS_BY_BAND, ITEM_TYPES, PHYSICS_CONFIG, TRACK_CONFIG } from './config.js';
+import { triggerBoost, triggerSpinOut } from './physics.js';
+import { signedLoopDelta, wrapS } from './track.js';
 
 export function rollWeightedItem(rank, rng) {
   let table = ITEM_ODDS_BY_BAND.mid;
