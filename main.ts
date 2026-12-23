@@ -1,52 +1,53 @@
-// Coral Bay Kart Rush hand-in entrypoint (Node 22+ standard library only).
-// Copies game/ and screenshots/ into MAKEFUN_OUTPUT_DIR (or /output in the grader)
-// and generates canonical dossier.json via vendor/makefun-game.ts.
+// Coral Bay Kart Rush — make.fun hand-in entrypoint.
+// Copies the finished game and its staged screenshots into the output
+// directory, then builds dossier.json through the vendored helper.
 
-import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { buildDossier, DossierError, type DossierCaps } from './vendor/makefun-game.ts';
+import { chmodSync, cpSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { buildDossier, DossierError } from "./vendor/makefun-game.ts";
 
-const repoRoot = fileURLToPath(new URL('.', import.meta.url));
-const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const repoRoot = dirname(fileURLToPath(import.meta.url));
+const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
 
-const GATE_CAPS: DossierCaps = {
-  text_max_bytes: 163840,
-  screenshots: { max: 4, max_bytes: 262144 },
+// Caps for this competition's dossier, in bytes unless noted otherwise.
+const caps = {
+  text_max_bytes: 163_840,
+  screenshots: { max: 4, max_bytes: 262_144 },
   game_max_files: 993,
-  game_max_bytes: 50331648,
-  game_path_max_bytes: 1000,
+  game_max_bytes: 50_331_648,
+  game_path_max_bytes: 1_000,
 };
 
-function copyEntryAssets(srcRoot: string, dstRoot: string): void {
-  mkdirSync(dstRoot, { recursive: true });
-
-  const dstGame = join(dstRoot, 'game');
-  if (existsSync(dstGame)) rmSync(dstGame, { recursive: true, force: true });
-  cpSync(join(srcRoot, 'game'), dstGame, { recursive: true });
-
-  const dstShots = join(dstRoot, 'screenshots');
-  if (existsSync(dstShots)) rmSync(dstShots, { recursive: true, force: true });
-  mkdirSync(dstShots, { recursive: true });
-  const srcShots = join(srcRoot, 'screenshots');
-  if (existsSync(srcShots)) {
-    cpSync(srcShots, dstShots, { recursive: true });
-  }
+function refreshCopy(name: string): void {
+  const destination = join(outputDir, name);
+  rmSync(destination, { recursive: true, force: true });
+  cpSync(join(repoRoot, name), destination, { recursive: true });
 }
 
-function runHandIn(): void {
-  copyEntryAssets(repoRoot, outputDir);
+async function main(): Promise<void> {
+  // The scorer may hand us a path that does not exist yet.
+  mkdirSync(outputDir, { recursive: true });
+  refreshCopy("game");
+  refreshCopy("screenshots");
+
+  let dossier: Uint8Array;
   try {
-    const dossierBytes = buildDossier(outputDir, GATE_CAPS);
-    writeFileSync(join(outputDir, 'dossier.json'), dossierBytes);
-  } catch (err) {
-    if (err instanceof DossierError) {
-      console.error(`main.ts: buildDossier rejected output (${err.limit ?? 'rule'}): ${err.message}`);
+    dossier = await buildDossier(outputDir, caps);
+  } catch (error) {
+    if (error instanceof DossierError) {
+      console.error(`dossier build failed: ${error.message}`);
       process.exitCode = 1;
       return;
     }
-    throw err;
+    throw error;
   }
+
+  const dossierPath = join(outputDir, "dossier.json");
+  writeFileSync(dossierPath, dossier);
+  // Keep the dossier world-readable regardless of the process umask,
+  // so a non-privileged scorer account can always read it back.
+  chmodSync(dossierPath, 0o644);
 }
 
-runHandIn();
+await main();
